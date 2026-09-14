@@ -268,6 +268,7 @@ def _min_max(arr: np.ndarray) -> tuple[list, list]:
 
 
 COMPONENT_TYPE = {np.dtype(np.float32): 5126, np.dtype(np.uint16): 5123, np.dtype(np.uint32): 5125}
+DEFAULT_TEX_SIZE = 256
 
 
 class _ViewWriter:
@@ -654,7 +655,7 @@ def write_gltf(
     arrays: dict,
     state: DazCharacterState,
     *,
-    tex_size: int = 2048,
+    tex_size: int = DEFAULT_TEX_SIZE,
     single_primitive: bool = False,
 ) -> dict:
     bones = state.bones
@@ -797,7 +798,7 @@ def write_character(
     state: DazCharacterState,
     out_path: str,
     *,
-    tex_size: int = 2048,
+    tex_size: int = DEFAULT_TEX_SIZE,
     single_primitive: bool = False,
     morph_normals: bool = False,
 ) -> dict:
@@ -813,7 +814,7 @@ def write_gltf_multi(
     mesh_specs: list[tuple[str, dict]],
     state: DazCharacterState,
     *,
-    tex_size: int = 2048,
+    tex_size: int = DEFAULT_TEX_SIZE,
     mesh_materials: list[dict[str, T.Material]] | None = None,
     bones: list[T.Bone] | None = None,
     local_by_id: dict[str, np.ndarray] | None = None,
@@ -1107,7 +1108,7 @@ def write_multi_character(
     extra_meshes: list[ConformedMesh],
     out_path: str,
     *,
-    tex_size: int = 2048,
+    tex_size: int = DEFAULT_TEX_SIZE,
     base_materials: dict[str, T.Material] | None = None,
     morph_normals: bool = False,
 ) -> dict:
@@ -1209,7 +1210,7 @@ def main() -> None:
     ap.add_argument("--library", default=DEFAULT_LIBRARY)
     ap.add_argument("--frame", type=float, default=0.0, help="animation frame sampled from layer presets")
     ap.add_argument(
-        "--tex-size", type=int, default=2048, help="max texture dimension when embedding (0 disables textures)"
+        "--tex-size", type=int, default=DEFAULT_TEX_SIZE, help="max texture dimension when embedding (0 disables textures)"
     )
     ap.add_argument(
         "--single-primitive", action="store_true", help="export all faces as one glTF primitive (one material)"

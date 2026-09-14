@@ -380,12 +380,9 @@ def evaluate_morphs(
         return key
 
     keys: list[list] = []
-    explicit_keys: set = set()
     for path, frag, base in items:
         if frag:
             k = add_node(path, frag, base)
-            if k is not None:
-                explicit_keys.add(k)
             keys.append([k] if k is not None else [])
         else:  # whole file: every morph/formula modifier at the same amount
             data = load_file(path)
@@ -394,9 +391,6 @@ def evaluate_morphs(
                 for m in (data or {}).get("modifier_library", []) or []
                 if m.get("morph") or m.get("formulas")
             ]
-            for k in ks:
-                if k is not None:
-                    explicit_keys.add(k)
             keys.append([k for k in ks if k is not None])
 
     def resolve_ref(path: str, frag: str, src_path: str):
@@ -452,17 +446,14 @@ def evaluate_morphs(
         return scene_channel(inp[1], inp[2], inp[3])
 
     # value = base + sum of driving formula contributions (fixed point).
-    # An explicitly supplied morph at a non-zero value is treated as the final
-    # channel value; formula outputs do not add to it again.  A morph stored
-    # at rest (0.0) is still formula-driven, so scenes that save both a master
-    # FBM and the driven morphs it controls do not lose the driven values.
+    # The stored channel value is the channel's own value; formulas add to it.
     values = {k: n["base"] for k, n in nodes.items()}
     for _ in range(len(nodes) + 2):
         new_values = {k: n["base"] for k, n in nodes.items()}
         for es in edges.values():
             for inp, out, const in es:
                 contrib = input_value(inp, values) * const
-                if out[0] == "morph" and (out[1] not in explicit_keys or abs(nodes[out[1]]["base"]) < 1e-12):
+                if out[0] == "morph":
                     new_values[out[1]] = new_values[out[1]] + contrib
         if all(abs(new_values[k] - values[k]) <= 1e-12 for k in values):
             values = new_values
