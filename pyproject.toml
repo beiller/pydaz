@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pydaz2"
+version = "0.1.0"
+description = "DAZ Studio (.dsf/.duf) parser and glTF 2.0 character exporter"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=9.0",
+]
+
+[project.scripts]
+daz2gltf = "pydaz.exporters.gltf_min:main"
+
+[tool.setuptools.packages.find]
+include = ["pydaz", "pydaz.*"]
+exclude = ["pydaz.tests*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "PERF",
+]
+ignore = [
+    "B905",
+    "SIM108",
+    "PERF401",
+    "PERF403",
+]

@@ -1,0 +1,1300 @@
+"""Minimal DAZ -> glTF 2.0 exporter."""
+
+from __future__ import annotations
+
+import argparse
+import colorsys
+import dataclasses
+import io
+import json
+import os
+import struct
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pydaz import data_types as T
+from pydaz.conform import compute_normals
+from pydaz.data_types import ConformedMesh, DazCharacterState, MorphTarget, fan_triangles
+from pydaz.daz_state import (
+    DEFAULT_LIBRARY,
+    _apply_node_deltas,
+    build_skeleton,
+    collect_materials,
+    load_character_state,
+    load_conformed_clothing,
+    load_daz_path,
+    load_scene_conforms,
+    mat4_to_quat,
+    resolve_path,
+    scene_base_geometry_fragment,
+    scene_morph_state,
+    top_level_scene_nodes,
+    trs_no_scale,
+)
+from pydaz.iray_material import iray_material
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+def _apply_root_to_points(m: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    return pts @ m[:3, :3].T + m[:3, 3]
+
+
+def _apply_root_to_vectors(m: np.ndarray, vecs: np.ndarray) -> np.ndarray:
+    return vecs @ m[:3, :3].T
+
+
+def _scale_base_bones_by_root(
+    bones: list[T.Bone], local_by_id: dict[str, np.ndarray], bind_by_id: dict[str, np.ndarray], root_m: np.ndarray
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    bone_ids = {b.id for b in bones}
+    local_out = dict(local_by_id)
+    bind_out = dict(bind_by_id)
+    for b in bones:
+        bind_out[b.id] = root_m @ bind_out[b.id]
+        if b.parent is None or b.parent not in bone_ids:
+            local_out[b.id] = root_m @ local_out[b.id]
+    return local_out, bind_out
+
+
+def _triangulate_faces(faces: list, material_groups: list[str]):
+    """Split quads/tris/n-gons into triangles, grouped by material group."""
+    tri_lists: list[list[int]] = []
+    group_tris: dict[str, list[list[int]]] = {}
+    for _fid, mg, vs in faces:
+        name = material_groups[mg] if 0 <= mg < len(material_groups) else f"group{mg}"
+        tris = fan_triangles(vs)
+        tri_lists.extend(tris)
+        group_tris.setdefault(name, []).extend(tris)
+    return tri_lists, group_tris
+
+
+def _skin_influences(n_verts: int, skin: T.Skin | None, bone_list: list[T.Bone]) -> tuple[np.ndarray, np.ndarray]:
+    """Top-4 skin influences per base vertex (weights normalized to sum 1)."""
+    jw_base = np.zeros((n_verts, 4), dtype=np.float32)
+    ji_base = np.zeros((n_verts, 4), dtype=np.uint16)
+    if skin is None:
+        ji_base[:, 0] = len(bone_list)
+        jw_base[:, 0] = 1.0
+        return jw_base, ji_base
+    hip_index = next((i for i, b in enumerate(bone_list) if b.name == "hip" or b.id == "hip"), 0)
+    joint_index = {b.name: i for i, b in enumerate(bone_list)}
+    joint_index.update({b.id: i for i, b in enumerate(bone_list) if b.id not in joint_index})
+    per_vert: list[list[tuple[int, float]]] = [[] for _ in range(n_verts)]
+    for j in skin.joints:
+        ji_id = joint_index.get(j.id)
+        if ji_id is None:
+            continue
+        for vid, w in j.weights:
+            if 0 <= vid < n_verts:
+                per_vert[vid].append((ji_id, w))
+    for v in range(n_verts):
+        top = sorted(per_vert[v], key=lambda x: -x[1])[:4]
+        for k, (bone, w) in enumerate(top):
+            ji_base[v, k] = bone
+            jw_base[v, k] = w
+    zero = jw_base.sum(axis=1) == 0
+    ji_base[zero, 0] = hip_index
+    jw_base[zero, 0] = 1.0
+    total = jw_base.sum(axis=1, keepdims=True)
+    total[total == 0] = 1.0
+    return jw_base / total, ji_base
+
+
+def _uv_corner_slots(
+    g: T.Geometry,
+    uv: T.UVSet | None,
+    n_verts: int,
+    verts_m: np.ndarray,
+    uvs_base: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    face_of_parts: list[np.ndarray] = []
+    vert_of_parts: list[np.ndarray] = []
+    for _fid, _mg, vs in g.faces:
+        arr = np.asarray(vs, dtype=np.int64)
+        face_of_parts.append(np.full(len(arr), len(face_of_parts), dtype=np.int64))
+        vert_of_parts.append(arr)
+    face_of = np.concatenate(face_of_parts)
+    vert_of = np.concatenate(vert_of_parts)
+
+    slot = vert_of.copy()
+    uvs_list = uv.uvs if uv is not None else []
+    pvi = uv.polygon_vertex_indices if uv is not None else []
+    if pvi:
+        fi = np.array([p[0] for p in pvi], dtype=np.int64)
+        vi = np.array([p[1] for p in pvi], dtype=np.int64)
+        ui = np.array([p[2] for p in pvi], dtype=np.int64)
+        order = np.lexsort((vi, fi))
+        fi, vi, ui = fi[order], vi[order], ui[order]
+        uniq_f, start_idx = np.unique(fi * n_verts + vi, return_index=True)
+        ov_vert = uniq_f % n_verts
+        ov_uv = ui[start_idx]
+        n_uv = len(uvs_list)
+        pair_uq, inv = np.unique(ov_vert * n_uv + ov_uv, return_inverse=True)
+        dup_id = n_verts + inv
+        hit = np.clip(np.searchsorted(uniq_f, face_of * n_verts + vert_of), 0, len(uniq_f) - 1)
+        match = uniq_f[hit] == face_of * n_verts + vert_of
+        slot = np.where(match, dup_id[hit], slot)
+        uvs_all = np.array([[a, 1.0 - b] for a, b in uvs_list], dtype=np.float32)
+        positions = np.concatenate([verts_m, verts_m[pair_uq // n_uv]])
+        uvs = np.concatenate([uvs_base, uvs_all[pair_uq % n_uv]])
+        src_of_out = np.concatenate([np.arange(n_verts), pair_uq // n_uv])
+    else:
+        positions = verts_m
+        uvs = uvs_base
+        src_of_out = np.arange(n_verts)
+    return positions, uvs, slot, src_of_out
+
+
+def _corner_triangle_groups(g: T.Geometry) -> tuple[np.ndarray, dict[str, list[np.ndarray]]]:
+    tri_rows: list[np.ndarray] = []
+    group_corner_tris: dict[str, list[np.ndarray]] = {}
+    c0 = 0
+    for _fid, mg, vs in g.faces:
+        n = len(vs)
+        rows = np.array(fan_triangles(range(c0, c0 + n)), dtype=np.int64)
+        name = g.material_groups[mg] if 0 <= mg < len(g.material_groups) else f"group{mg}"
+        group_corner_tris.setdefault(name, []).append(rows)
+        tri_rows.append(rows)
+        c0 += n
+    return np.vstack(tri_rows), group_corner_tris
+
+
+def _remove_hidden_faces(g: T.Geometry, uv: T.UVSet | None, hidden_faces: set[int]) -> tuple[T.Geometry, T.UVSet | None]:
+    faces = g.faces
+    n = len(faces)
+    is_hidden = np.zeros(n, dtype=bool)
+    for h in hidden_faces:
+        if 0 <= h < n:
+            is_hidden[h] = True
+    if not is_hidden.any():
+        return g, uv
+    new_idx = np.arange(n, dtype=np.int64) - (np.cumsum(is_hidden) - is_hidden)
+    new_faces = [f for i, f in enumerate(faces) if not is_hidden[i]]
+    if uv is not None and uv.polygon_vertex_indices:
+        new_pvi = [
+            (int(new_idx[fi]) if 0 <= fi < n else fi, vi, ui)
+            for fi, vi, ui in uv.polygon_vertex_indices
+            if not (0 <= fi < n and is_hidden[fi])
+        ]
+        uv = dataclasses.replace(uv, polygon_vertex_indices=new_pvi)
+    return dataclasses.replace(g, faces=new_faces), uv
+
+
+def build_mesh_arrays(
+    figure: T.DazFile,
+    uvset: T.DazFile,
+    verts_m: np.ndarray,
+    *,
+    geometry: T.Geometry | None = None,
+    skin: T.Skin | None = None,
+    bones: list[T.Bone] | None = None,
+    morph_targets: list[MorphTarget] | None = None,
+    morph_normals: bool = False,
+    weld_normals: dict[int, np.ndarray] | None = None,
+    hidden_faces: set[int] | None = None,
+) -> dict:
+    g = geometry or figure.geometry
+    if g is None:
+        raise ValueError("no geometry to export")
+    uv = uvset.uv_set
+    full_g = g
+    if hidden_faces:
+        g, uv = _remove_hidden_faces(g, uv, hidden_faces)
+    n_verts = len(verts_m)
+
+    if skin is None:
+        skin = figure.skin
+    bone_list = bones if bones is not None else figure.bones
+    jw_base, ji_base = _skin_influences(n_verts, skin, bone_list)
+
+    full_tris = np.array(_triangulate_faces(full_g.faces, full_g.material_groups)[0], dtype=np.int64)
+    norms_base = compute_normals(verts_m, full_tris)
+    if weld_normals:
+        for gv, n in weld_normals.items():
+            norms_base[gv] = n
+    uvs_base = (
+        np.array([[uv.uvs[v][0], 1.0 - uv.uvs[v][1]] for v in range(n_verts)], dtype=np.float32)
+        if uv is not None
+        else np.zeros((n_verts, 2), dtype=np.float32)
+    )
+
+    positions, uvs, slot, src_of_out = _uv_corner_slots(g, uv, n_verts, verts_m, uvs_base)
+
+    tri_c, group_corner_tris = _corner_triangle_groups(g)
+    indices = slot[tri_c].ravel()
+    idx_dtype = np.uint32 if len(positions) > 0xFFFF else np.uint16
+    groups = [(name, slot[np.vstack(arrs)].ravel().astype(idx_dtype)) for name, arrs in group_corner_tris.items()]
+
+    targets: list[dict] = []
+    if morph_targets:
+        for mt in morph_targets:
+            target: dict = {
+                "name": mt.name,
+                "position": np.asarray(mt.position[src_of_out], dtype=np.float32),
+                "weight": float(mt.weight),
+            }
+            if morph_normals:
+                target["normal"] = (
+                    compute_normals(verts_m + mt.position, full_tris)[src_of_out] - norms_base[src_of_out]
+                ).astype(np.float32)
+            targets.append(target)
+
+    return {
+        "positions": positions.astype(np.float32),
+        "normals": norms_base[src_of_out].astype(np.float32),
+        "uvs": uvs,
+        "joints": ji_base[src_of_out],
+        "weights": jw_base[src_of_out],
+        "indices": indices.astype(idx_dtype),
+        "groups": groups,
+        "targets": targets,
+    }
+
+
+def _pad(buf: bytearray, align: int) -> int:
+    while len(buf) % align != 0:
+        buf.append(0)
+    return len(buf)
+
+
+def _min_max(arr: np.ndarray) -> tuple[list, list]:
+    if arr.ndim == 1:
+        return [float(arr.min())], [float(arr.max())]
+    return [float(v) for v in arr.min(axis=0)], [float(v) for v in arr.max(axis=0)]
+
+
+COMPONENT_TYPE = {np.dtype(np.float32): 5126, np.dtype(np.uint16): 5123, np.dtype(np.uint32): 5125}
+
+
+class _ViewWriter:
+    """Accumulates the binary buffer plus its glTF bufferViews and accessors."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.views: list[dict] = []
+        self.accessors: list[dict] = []
+
+    def add_view(self, arr: np.ndarray, target: int | None, accessor_type: str, with_minmax: bool = False) -> int:
+        off = _pad(self.buf, 4)
+        raw = arr.tobytes()
+        self.buf.extend(raw)
+        self.views.append(
+            {"buffer": 0, "byteOffset": off, "byteLength": len(raw), **({"target": target} if target else {})}
+        )
+        acc = {
+            "bufferView": len(self.views) - 1,
+            "componentType": COMPONENT_TYPE[arr.dtype],
+            "count": arr.shape[0] if arr.ndim > 1 else arr.size,
+            "type": accessor_type,
+        }
+        if with_minmax:
+            mn, mx = _min_max(arr)
+            acc["min"] = mn
+            acc["max"] = mx
+        self.accessors.append(acc)
+        return len(self.accessors) - 1
+
+    def add_index_view(self, idx_arr: np.ndarray) -> int:
+        is32 = idx_arr.dtype == np.uint32
+        off = _pad(self.buf, 4 if is32 else 2)
+        raw = idx_arr.tobytes()
+        self.buf.extend(raw)
+        self.views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw), "target": 34963})
+        self.accessors.append(
+            {
+                "bufferView": len(self.views) - 1,
+                "componentType": 5125 if is32 else 5123,
+                "count": len(idx_arr),
+                "type": "SCALAR",
+            }
+        )
+        return len(self.accessors) - 1
+
+
+def _build_target_defs(arrays: dict, add_view: Callable[..., int]) -> tuple[list[dict], list[dict]]:
+    target_defs: list[dict] = []
+    for t in arrays.get("targets", []):
+        target: dict = {"POSITION": add_view(t["position"], 34962, "VEC3")}
+        if "normal" in t:
+            target["NORMAL"] = add_view(t["normal"], 34962, "VEC3")
+        target_defs.append({"name": t["name"], "weight": t["weight"], "target": target})
+    return target_defs, [td["target"] for td in target_defs]
+
+
+def _mesh_attribute_views(writer: _ViewWriter, arrays: dict) -> tuple[dict, list[dict], list[dict]]:
+    pos_acc = writer.add_view(arrays["positions"], 34962, "VEC3", with_minmax=True)
+    norm_acc = writer.add_view(arrays["normals"], 34962, "VEC3")
+    uv_acc = writer.add_view(arrays["uvs"], 34962, "VEC2")
+    ji_acc = writer.add_view(arrays["joints"], 34962, "VEC4")
+    jw_acc = writer.add_view(arrays["weights"], 34962, "VEC4")
+    target_defs, primitive_targets = _build_target_defs(arrays, writer.add_view)
+    attrs = {
+        "POSITION": pos_acc,
+        "NORMAL": norm_acc,
+        "TEXCOORD_0": uv_acc,
+        "JOINTS_0": ji_acc,
+        "WEIGHTS_0": jw_acc,
+    }
+    return attrs, target_defs, primitive_targets
+
+
+def _mesh_primitives(
+    writer: _ViewWriter,
+    groups: list[tuple[str | None, np.ndarray]],
+    attrs: dict,
+    primitive_targets: list[dict],
+    material_for: Callable[[str | None], int],
+) -> list[dict]:
+    primitives: list[dict] = []
+    for gname, gidx in groups:
+        if len(gidx) == 0:
+            continue
+        primitive: dict = {
+            "attributes": attrs,
+            "indices": writer.add_index_view(gidx),
+            "material": material_for(gname),
+            "mode": 4,
+        }
+        if primitive_targets:
+            primitive["targets"] = primitive_targets
+        primitives.append(primitive)
+    return primitives
+
+
+def _mesh_entry(name: str | None, primitives: list[dict], target_defs: list[dict]) -> dict:
+    mesh: dict = {}
+    if name is not None:
+        mesh["name"] = name
+    mesh["primitives"] = primitives
+    if target_defs:
+        mesh["weights"] = [td["weight"] for td in target_defs]
+        mesh["extras"] = {"targetNames": [td["name"] for td in target_defs]}
+    return mesh
+
+
+def _bone_node_index(bones: list[T.Bone], start: int) -> dict[str, int]:
+    return {b.id: start + i for i, b in enumerate(bones)}
+
+
+def _bone_children(bones: list[T.Bone], node_index: dict[str, int]) -> tuple[dict[int, list[int]], list[int]]:
+    bone_children: dict[int, list[int]] = {}
+    root_children: list[int] = []
+    for b in bones:
+        node_idx = node_index[b.id]
+        if b.parent is not None and b.parent in node_index:
+            bone_children.setdefault(node_index[b.parent], []).append(node_idx)
+        else:
+            root_children.append(node_idx)
+    return bone_children, root_children
+
+
+def _bone_node_entries(
+    bones: list[T.Bone],
+    local_by_id: dict[str, np.ndarray],
+    node_index: dict[str, int],
+    bone_children: dict[int, list[int]],
+) -> list[dict]:
+    entries: list[dict] = []
+    for b in bones:
+        entry: dict = {"name": b.name}
+        m = local_by_id.get(b.id, np.eye(4))
+        entry["translation"] = [float(v) for v in m[:3, 3]]
+        entry["rotation"] = mat4_to_quat(m[:3, :3])
+        s = np.linalg.norm(m[:3, :3], axis=0)
+        if not np.allclose(s, 1.0, atol=1e-6):
+            entry["scale"] = [float(v) for v in s]
+        kids = bone_children.get(node_index[b.id])
+        if kids:
+            entry["children"] = kids
+        entries.append(entry)
+    return entries
+
+
+def _add_ibm_view(bones: list[T.Bone], bind_by_id: dict[str, np.ndarray], writer: _ViewWriter) -> int:
+    ibm_mats = [np.linalg.inv(bind_by_id.get(b.id, np.eye(4))) for b in bones]
+    ibm_mats.append(np.eye(4))
+    ibm = np.stack(ibm_mats).transpose(0, 2, 1).astype(np.float32)
+    return writer.add_view(ibm, 34962, "MAT4")
+
+
+def _write_gltf_file(out_json: str, out_bin: str, buf: bytearray, gltf: dict) -> None:
+    if out_json.lower().endswith(".glb"):
+        json_bytes = json.dumps(gltf).encode("utf-8")
+        while len(json_bytes) % 4:
+            json_bytes += b" "
+        bin_bytes = bytes(buf)
+        while len(bin_bytes) % 4:
+            bin_bytes += b"\x00"
+        with open(out_json, "wb") as glb:
+            glb.write(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)))
+            glb.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+            glb.write(json_bytes)
+            glb.write(struct.pack("<II", len(bin_bytes), 0x004E4942))
+            glb.write(bin_bytes)
+    else:
+        with open(out_bin, "wb") as bin_fh:
+            bin_fh.write(bytes(buf))
+        with open(out_json, "w") as json_fh:
+            json.dump(gltf, json_fh, indent=1)
+
+
+def _pose_animation(
+    writer: _ViewWriter,
+    pose_frame: float,
+    bones: list[T.Bone],
+    node_index: dict[str, int],
+    local_by_id: dict[str, np.ndarray],
+    pose_local_by_id: dict[str, np.ndarray],
+    root_pose_trs: np.ndarray | None,
+    root_node_idx: int,
+) -> list[dict]:
+    times = np.array([float(pose_frame)], dtype=np.float32)
+    time_acc = writer.add_view(times, None, "SCALAR")
+    samplers: list[dict] = []
+    channels: list[dict] = []
+
+    def add_channel(node_idx: int, path: str, values: np.ndarray) -> None:
+        acc = writer.add_view(values, None, "VEC3" if values.shape[1] == 3 else "VEC4")
+        samplers.append({"input": time_acc, "output": acc, "interpolation": "LINEAR"})
+        channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": path}})
+
+    if root_pose_trs is not None and not np.allclose(root_pose_trs, np.eye(4), atol=1e-6):
+        add_channel(root_node_idx, "translation", root_pose_trs[:3, 3].astype(np.float32).reshape(1, 3))
+        add_channel(
+            root_node_idx, "rotation", np.array(mat4_to_quat(root_pose_trs[:3, :3]), dtype=np.float32).reshape(1, 4)
+        )
+        s = np.linalg.norm(root_pose_trs[:3, :3], axis=0)
+        if not np.allclose(s, 1.0, atol=1e-6):
+            add_channel(root_node_idx, "scale", s.astype(np.float32).reshape(1, 3))
+
+    for b in bones:
+        rest_m = local_by_id.get(b.id)
+        posed_m = pose_local_by_id.get(b.id)
+        if rest_m is None or posed_m is None:
+            continue
+        if np.allclose(rest_m, posed_m, atol=1e-6):
+            continue
+        node_idx = node_index[b.id]
+        add_channel(node_idx, "translation", posed_m[:3, 3].astype(np.float32).reshape(1, 3))
+        add_channel(node_idx, "rotation", np.array(mat4_to_quat(posed_m[:3, :3]), dtype=np.float32).reshape(1, 4))
+        s = np.linalg.norm(posed_m[:3, :3], axis=0)
+        if not np.allclose(s, 1.0, atol=1e-6):
+            add_channel(node_idx, "scale", s.astype(np.float32).reshape(1, 3))
+    if samplers:
+        return [{"samplers": samplers, "channels": channels}]
+    return []
+
+
+def _linear_to_srgb_image(img) -> Image.Image:
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    arr = np.where(arr <= 0.0031308, arr * 12.92, 1.055 * np.power(arr, 1.0 / 2.4) - 0.055)
+    from PIL import Image
+
+    return Image.fromarray((np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8), "L")
+
+
+def _fit_image(im: Image.Image, tex_size: int) -> Image.Image:
+    from PIL import Image
+
+    if max(im.size) > tex_size:
+        im.thumbnail((tex_size, tex_size), Image.LANCZOS)
+    return im
+
+
+def embed_texture(
+    base_path: str, alpha_path: str, buf: bytearray, views: list, accessors: list, images: list, tex_size: int
+) -> int:
+    from PIL import Image
+
+    if base_path:
+        im = _fit_image(Image.open(base_path), tex_size)
+    elif alpha_path:
+        probe = _fit_image(Image.open(alpha_path), tex_size)
+        im = Image.new("RGB", probe.size, (255, 255, 255))
+    else:
+        size = max(1, int(tex_size))
+        im = Image.new("RGB", (size, size), (255, 255, 255))
+
+    if alpha_path:
+        alpha = _fit_image(Image.open(alpha_path), tex_size)
+        alpha = alpha.convert("L").resize(im.size, Image.LANCZOS)
+        alpha = _linear_to_srgb_image(alpha)
+        im = im.convert("RGBA")
+        im.putalpha(alpha)
+    elif im.mode != "RGB":
+        im = im.convert("RGB")
+
+    bio = io.BytesIO()
+    im.save(bio, "PNG")
+    raw = bio.getvalue()
+    off = _pad(buf, 4)
+    buf.extend(raw)
+    views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw)})
+    accessors.append({"bufferView": len(views) - 1, "componentType": 5121, "count": len(raw), "type": "SCALAR"})
+    images.append(
+        {
+            "name": os.path.splitext(os.path.basename(base_path or alpha_path))[0],
+            "mimeType": "image/png",
+            "bufferView": len(views) - 1,
+        }
+    )
+    return len(images) - 1
+
+
+GROUP_COLORS = {
+    "Torso": (0.87, 0.68, 0.55),
+    "Face": (0.90, 0.72, 0.58),
+    "Lips": (0.75, 0.35, 0.35),
+    "Teeth": (0.95, 0.95, 0.92),
+    "Ears": (0.88, 0.69, 0.56),
+    "Legs": (0.87, 0.68, 0.55),
+    "EyeSocket": (0.55, 0.45, 0.40),
+    "Mouth": (0.55, 0.25, 0.25),
+    "Arms": (0.87, 0.68, 0.55),
+    "Pupils": (0.05, 0.05, 0.05),
+    "EyeMoisture": (0.9, 0.9, 0.95),
+    "Fingernails": (0.92, 0.88, 0.85),
+    "Cornea": (0.85, 0.88, 0.92),
+    "Irises": (0.35, 0.55, 0.65),
+    "Sclera": (0.96, 0.96, 0.97),
+    "Toenails": (0.92, 0.88, 0.85),
+    "Eyelashes": (0.15, 0.10, 0.08),
+}
+
+
+def group_color(name: str | None, idx: int) -> tuple[float, float, float]:
+    if name in GROUP_COLORS:
+        return GROUP_COLORS[name]
+    h = (idx * 0.61803398875) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(h, 0.45, 0.85)
+    return (r, g, b)
+
+
+def _extensions_used(materials: list[dict]) -> list[str]:
+    exts: set[str] = set()
+    for m in materials:
+        exts.update((m.get("extensions") or {}).keys())
+    return sorted(exts)
+
+
+def _gltf_pbr(
+    mat_def: T.Material | None,
+    name: str | None,
+    mat_count: int,
+    library: str,
+    tex_size: int,
+    buf: bytearray,
+    views: list,
+    accessors: list,
+    images: list,
+    textures: list,
+    img_cache: dict[tuple[str, str], int],
+) -> dict:
+    iray = iray_material(mat_def)
+    base_full = ""
+    alpha_full = ""
+    if tex_size > 0:
+        if iray.base_color:
+            base_full = resolve_path(iray.base_color, library, required=False) or ""
+        if iray.alpha:
+            alpha_full = resolve_path(iray.alpha, library, required=False) or ""
+
+    pbr: dict = {
+        "metallicFactor": iray.metallic_factor if iray.metallic_factor is not None else 0.0,
+        "roughnessFactor": iray.roughness_factor if iray.roughness_factor is not None else 0.8,
+    }
+    tex_idx = None
+    if base_full or alpha_full:
+        key = (base_full, alpha_full)
+        if key in img_cache:
+            tex_idx = img_cache[key]
+        else:
+            tex_idx = embed_texture(base_full, alpha_full, buf, views, accessors, images, tex_size)
+            img_cache[key] = tex_idx
+
+    tint = iray.transmission_color or [1.0, 1.0, 1.0]
+    if tex_idx is not None:
+        textures.append({"source": tex_idx})
+        pbr["baseColorTexture"] = {"index": len(textures) - 1}
+        base_factor = [1.0, 1.0, 1.0, 1.0] if base_full else (iray.base_color_factor or [1.0, 1.0, 1.0, 1.0])
+    else:
+        if iray.base_color_factor is not None:
+            base_factor = iray.base_color_factor
+        elif iray.transmission_factor is not None:
+            base_factor = [tint[0], tint[1], tint[2], 1.0]
+        else:
+            color = group_color(name, mat_count)
+            base_factor = [color[0], color[1], color[2], 1.0]
+    alpha = iray.alpha_factor if iray.alpha_factor is not None else base_factor[3]
+    pbr["baseColorFactor"] = [base_factor[0] * tint[0], base_factor[1] * tint[1], base_factor[2] * tint[2], alpha]
+
+    mat: dict = {"name": name or f"group{mat_count}", "pbrMetallicRoughness": pbr}
+    if iray.alpha_mode != "OPAQUE":
+        mat["alphaMode"] = iray.alpha_mode
+        if iray.alpha_mode == "MASK":
+            mat["alphaCutoff"] = 0.5
+    if iray.transmission_factor is not None:
+        mat["extensions"] = {
+            "KHR_materials_transmission": {
+                "transmissionFactor": iray.transmission_factor,
+                "ior": iray.ior if iray.ior is not None else 1.0,
+                "thickness": iray.thickness if iray.thickness is not None else 0.0,
+            }
+        }
+    return mat
+
+
+def write_gltf(
+    out_json: str,
+    out_bin: str,
+    arrays: dict,
+    state: DazCharacterState,
+    *,
+    tex_size: int = 2048,
+    single_primitive: bool = False,
+) -> dict:
+    bones = state.bones
+    local_by_id = dict(state.local_by_id)
+    bind_by_id = dict(state.bind_by_id)
+    root_m = state.root_local_trs
+    if not np.allclose(root_m, np.eye(4), atol=1e-9):
+        local_by_id, bind_by_id = _scale_base_bones_by_root(bones, local_by_id, bind_by_id, root_m)
+        if state.pose_local_by_id is not None:
+            pose_local_by_id = dict(state.pose_local_by_id)
+            bone_ids = {b.id for b in bones}
+            for b in bones:
+                if b.parent is None or b.parent not in bone_ids:
+                    pose_local_by_id[b.id] = root_m @ pose_local_by_id[b.id]
+        else:
+            pose_local_by_id = None
+    else:
+        pose_local_by_id = state.pose_local_by_id
+    library = state.library
+    materials_by_group = state.materials
+    root_pose_trs = state.root_pose_trs
+    writer = _ViewWriter()
+    images: list[dict] = []
+    textures: list[dict] = []
+    img_cache: dict[tuple[str, str], int] = {}
+
+    attrs, target_defs, primitive_targets = _mesh_attribute_views(writer, arrays)
+
+    groups: list[tuple[str | None, np.ndarray]]
+    if single_primitive:
+        groups = [(None, arrays["indices"])]
+    else:
+        groups = arrays.get("groups") or [(None, arrays["indices"])]
+    materials: list[dict] = []
+
+    def material_for(gname: str | None) -> int:
+        mat_def = materials_by_group.get(gname) if gname is not None else None
+        mat_idx = len(materials)
+        materials.append(
+            _gltf_pbr(
+                mat_def,
+                gname,
+                mat_idx,
+                library,
+                tex_size,
+                writer.buf,
+                writer.views,
+                writer.accessors,
+                images,
+                textures,
+                img_cache,
+            )
+        )
+        return mat_idx
+
+    primitives = _mesh_primitives(writer, groups, attrs, primitive_targets, material_for)
+
+    ibm_acc = _add_ibm_view(bones, bind_by_id, writer)
+
+    zup_node: dict = {"name": "Z_UP"}
+    arm_node: dict = {"name": "Armature"}
+    mesh_node: dict = {"name": "Mesh", "mesh": 0, "skin": 0}
+    root_node: dict = {"name": "root"}
+    nodes_out: list[dict] = [zup_node, arm_node, mesh_node, root_node]
+    zup_node["children"] = [1]
+    arm_node["children"] = [2, 3]
+    node_index = _bone_node_index(bones, 4)
+    bone_children, root_children = _bone_children(bones, node_index)
+    if root_children:
+        root_node["children"] = root_children
+    nodes_out.extend(_bone_node_entries(bones, local_by_id, node_index, bone_children))
+
+    root_animated = root_pose_trs is not None and not np.allclose(root_pose_trs, np.eye(4), atol=1e-6)
+    animations: list[dict] = []
+    if pose_local_by_id or root_animated:
+        animations = _pose_animation(
+            writer, state.frame, bones, node_index, local_by_id, pose_local_by_id or {}, root_pose_trs, 3
+        )
+
+    mesh = _mesh_entry(None, primitives, target_defs)
+    exts = _extensions_used(materials)
+    gltf = {
+        "asset": {"version": "2.0", "generator": "pydaz gltf_min"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": nodes_out,
+        **({"extensionsUsed": exts} if exts else {}),
+        "materials": materials,
+        "images": images,
+        "textures": textures,
+        "meshes": [mesh],
+        "skins": [
+            {
+                "joints": list(range(4, 4 + len(bones))) + [3],
+                "inverseBindMatrices": ibm_acc,
+            }
+        ],
+        **({"animations": animations} if animations else {}),
+        "buffers": (
+            [{"byteLength": len(writer.buf)}]
+            if out_json.lower().endswith(".glb")
+            else [{"byteLength": len(writer.buf), "uri": os.path.basename(out_bin)}]
+        ),
+        "bufferViews": writer.views,
+        "accessors": writer.accessors,
+    }
+
+    _write_gltf_file(out_json, out_bin, writer.buf, gltf)
+    return gltf
+
+
+def _bin_path(out_path: str) -> str:
+    return "" if out_path.lower().endswith(".glb") else out_path.rsplit(".", 1)[0] + ".bin"
+
+
+def _base_body_arrays(
+    state: DazCharacterState,
+    bones: list[T.Bone],
+    morph_normals: bool,
+    hidden_faces: set[int] | None = None,
+) -> dict:
+    root_m = state.root_local_trs
+    base_verts = _apply_root_to_points(root_m, state.rest_vertices)
+    base_morphs = [
+        MorphTarget(name=t.name, position=_apply_root_to_vectors(root_m, t.position), weight=t.weight)
+        for t in state.morph_targets
+    ]
+    return build_mesh_arrays(
+        state.figure,
+        state.uvset,
+        base_verts,
+        bones=bones,
+        morph_targets=base_morphs,
+        morph_normals=morph_normals,
+        hidden_faces=hidden_faces,
+    )
+
+
+def write_character(
+    state: DazCharacterState,
+    out_path: str,
+    *,
+    tex_size: int = 2048,
+    single_primitive: bool = False,
+    morph_normals: bool = False,
+) -> dict:
+    arrays = _base_body_arrays(state, state.bones, morph_normals)
+    write_gltf(out_path, _bin_path(out_path), arrays, state, tex_size=tex_size, single_primitive=single_primitive)
+    faces = len(state.figure.geometry.faces) if state.figure.geometry else 0
+    return {"vertices": len(state.rest_vertices), "faces": faces, "bones": len(state.bones)}
+
+
+def write_gltf_multi(
+    out_json: str,
+    out_bin: str,
+    mesh_specs: list[tuple[str, dict]],
+    state: DazCharacterState,
+    *,
+    tex_size: int = 2048,
+    mesh_materials: list[dict[str, T.Material]] | None = None,
+    bones: list[T.Bone] | None = None,
+    local_by_id: dict[str, np.ndarray] | None = None,
+    bind_by_id: dict[str, np.ndarray] | None = None,
+) -> dict:
+    if mesh_materials is None:
+        mesh_materials = [state.materials for _ in mesh_specs]
+    writer = _ViewWriter()
+    images: list[dict] = []
+    textures: list[dict] = []
+    materials: list[dict] = []
+    img_cache: dict[tuple[str, str], int] = {}
+    mat_cache: dict[tuple[int, str | None], int] = {}
+
+    def material_index(mesh_idx: int, group_name: str | None) -> int:
+        key = (mesh_idx, group_name)
+        if key in mat_cache:
+            return mat_cache[key]
+        mat_def = mesh_materials[mesh_idx].get(group_name) if group_name is not None else None
+        materials.append(
+            _gltf_pbr(
+                mat_def,
+                group_name,
+                len(materials),
+                state.library,
+                tex_size,
+                writer.buf,
+                writer.views,
+                writer.accessors,
+                images,
+                textures,
+                img_cache,
+            )
+        )
+        mat_cache[key] = len(materials) - 1
+        return mat_cache[key]
+
+    meshes: list[dict] = []
+    for i, (name, arrays) in enumerate(mesh_specs):
+        attrs, target_defs, primitive_targets = _mesh_attribute_views(writer, arrays)
+        groups: list[tuple[str | None, np.ndarray]] = arrays.get("groups") or [(None, arrays["indices"])]
+        primitives = _mesh_primitives(writer, groups, attrs, primitive_targets, partial(material_index, i))
+        meshes.append(_mesh_entry(name, primitives, target_defs))
+
+    if bones is None:
+        bones = state.bones
+    if local_by_id is None:
+        local_by_id = dict(state.local_by_id)
+    if bind_by_id is None:
+        bind_by_id = dict(state.bind_by_id)
+    root_m = state.root_local_trs if state.root_local_trs is not None else np.eye(4)
+    if not np.allclose(root_m, np.eye(4), atol=1e-9):
+        base_bones = [b for b in bones if b.id in {x.id for x in state.bones}]
+        local_by_id, bind_by_id = _scale_base_bones_by_root(base_bones, local_by_id, bind_by_id, root_m)
+    ibm_acc = _add_ibm_view(bones, bind_by_id, writer)
+
+    root_index = 2
+    mesh_start = 3
+    bone_start = mesh_start + len(mesh_specs)
+
+    root_node: dict = {"name": "root"}
+
+    nodes_out: list[dict] = [
+        {"name": "Z_UP", "children": [1]},
+        {"name": "Armature", "children": [root_index] + list(range(mesh_start, bone_start))},
+        root_node,
+    ]
+    for i, (name, _arrays) in enumerate(mesh_specs):
+        nodes_out.append({"name": name or f"Mesh{i}", "mesh": i, "skin": 0})
+
+    node_index = _bone_node_index(bones, bone_start)
+    bone_children, root_children = _bone_children(bones, node_index)
+    if root_children:
+        root_node["children"] = root_children
+    nodes_out.extend(_bone_node_entries(bones, local_by_id, node_index, bone_children))
+
+    exts = _extensions_used(materials)
+    gltf = {
+        "asset": {"version": "2.0", "generator": "pydaz gltf_min"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": nodes_out,
+        **({"extensionsUsed": exts} if exts else {}),
+        "meshes": meshes,
+        "materials": materials,
+        "images": images,
+        "textures": textures,
+        "skins": [
+            {
+                "joints": list(range(bone_start, bone_start + len(bones))) + [root_index],
+                "inverseBindMatrices": ibm_acc,
+            }
+        ],
+        "buffers": (
+            [{"byteLength": len(writer.buf)}]
+            if out_json.lower().endswith(".glb")
+            else [{"byteLength": len(writer.buf), "uri": os.path.basename(out_bin)}]
+        ),
+        "bufferViews": writer.views,
+        "accessors": writer.accessors,
+    }
+
+    _write_gltf_file(out_json, out_bin, writer.buf, gltf)
+    return gltf
+
+
+def _missing_bone_ids(mesh: ConformedMesh, skin: T.Skin, existing: set[str]) -> dict[str, str]:
+    missing: dict[str, str] = {}
+    for j in skin.joints:
+        if j.id in existing or j.id in missing:
+            continue
+        uid = f"{mesh.name} {j.id}"
+        while uid in existing:
+            uid = f"{uid} 2"
+        missing[j.id] = uid
+        existing.add(uid)
+    return missing
+
+
+def _local_node_to_bone(
+    mesh: ConformedMesh, missing: dict[str, str], name_to_id: dict[str, str], base_ids: set[str]
+) -> dict[str, str]:
+    local_node_to_bone: dict[str, str] = {}
+    for n in mesh.nodes:
+        if n.name in missing:
+            local_node_to_bone[n.id] = missing[n.name]
+        elif n.id in missing:
+            local_node_to_bone[n.id] = missing[n.id]
+        elif n.name in name_to_id:
+            local_node_to_bone[n.id] = name_to_id[n.name]
+        elif n.id in base_ids:
+            local_node_to_bone[n.id] = n.id
+        elif n.name in base_ids:
+            local_node_to_bone[n.id] = n.name
+    return local_node_to_bone
+
+
+def _extra_bone_worlds(
+    mesh: ConformedMesh,
+    missing: dict[str, str],
+    state: DazCharacterState,
+    base_ids: set[str],
+    name_to_id: dict[str, str],
+    extra_world: dict[str, np.ndarray],
+    extra_parent_of: dict[str, str | None],
+    extra_base_morph: dict[str, np.ndarray],
+    static_worlds: dict[str, np.ndarray],
+    base_statics: dict[str, np.ndarray],
+) -> list[tuple[str, str | None, np.ndarray, np.ndarray]]:
+    eye = np.eye(4)
+    rest_world, _ = build_skeleton(mesh.nodes) if mesh.nodes else ({}, {})
+    posed_nodes = _apply_node_deltas(mesh.nodes, mesh.node_deltas) if mesh.nodes else []
+    posed_world, _ = build_skeleton(posed_nodes) if posed_nodes else ({}, {})
+    node_by_id = {n.id: n for n in mesh.nodes}
+    node_by_name = {n.name: n for n in mesh.nodes if n.name}
+    local_node_to_bone = _local_node_to_bone(mesh, missing, name_to_id, base_ids)
+
+    def resolve(pid: str | None) -> str | None:
+        if not pid:
+            return None
+        n = node_by_id.get(pid) or node_by_name.get(pid)
+        if n is not None and n.id in local_node_to_bone:
+            return local_node_to_bone[n.id]
+        if pid in missing:
+            return missing[pid]
+        if pid in name_to_id:
+            return name_to_id[pid]
+        if pid in base_ids or pid in extra_world:
+            return pid
+        return None
+
+    parent_of: dict[str, str | None] = {}
+    node_pose: dict[str, np.ndarray] = {}
+    for jid, uid in missing.items():
+        node = node_by_name.get(jid) or node_by_id.get(jid)
+        nid = node.id if node is not None else jid
+        cr = rest_world.get(nid, eye)
+        cp = posed_world.get(nid, cr)
+        parent = resolve(node.parent if node else None)
+        if parent is None:
+            parent = "hip" if "hip" in base_ids else None
+        parent_of[uid] = parent
+        extra_parent_of[uid] = parent
+        node_pose[uid] = trs_no_scale(cp)
+
+    def base_morph_for(pid: str | None) -> np.ndarray:
+        if pid is None:
+            return eye
+        if pid in extra_base_morph:
+            return extra_base_morph[pid]
+        if pid in static_worlds:
+            bw = trs_no_scale(static_worlds[pid])
+            br = trs_no_scale(base_statics.get(pid, bw))
+        else:
+            bw = trs_no_scale(base_statics.get(pid, eye))
+            br = bw
+        bm = bw @ np.linalg.inv(br)
+        extra_base_morph[pid] = bm
+        return bm
+
+    def world_for(pid: str | None) -> np.ndarray:
+        if pid is None:
+            return eye
+        if pid in extra_world:
+            return extra_world[pid]
+        if pid in static_worlds:
+            return trs_no_scale(static_worlds[pid])
+        if pid in base_statics:
+            return trs_no_scale(base_statics[pid])
+        return eye
+
+    def ensure_world(uid: str) -> np.ndarray:
+        if uid in extra_world:
+            return extra_world[uid]
+        p = extra_parent_of[uid]
+        if p is not None and p in extra_parent_of:
+            ensure_world(p)
+        bm = base_morph_for(p)
+        w = bm @ node_pose[uid]
+        extra_world[uid] = w
+        extra_base_morph[uid] = bm
+        return w
+
+    out: list[tuple[str, str | None, np.ndarray, np.ndarray]] = []
+    for uid in missing.values():
+        w = ensure_world(uid)
+        parent = parent_of[uid]
+        if parent is not None and parent in extra_parent_of:
+            pw = ensure_world(parent)
+        else:
+            pw = world_for(parent)
+        out.append((uid, parent, np.linalg.inv(pw) @ w, state.root_local_trs @ w))
+    return out
+
+
+def _remap_joints(skin: T.Skin, missing: dict[str, str]) -> T.Skin:
+    joints = []
+    for j in skin.joints:
+        if j.id in missing:
+            joints.append(T.Joint(id=missing[j.id], node=j.node, weights=j.weights))
+        else:
+            joints.append(j)
+    return T.Skin(node=skin.node, geometry=skin.geometry, vertex_count=skin.vertex_count, joints=joints)
+
+
+def _combine_extra_bones(
+    state: DazCharacterState, meshes: list[ConformedMesh]
+) -> tuple[list[T.Bone], list[T.Skin | None], dict[str, np.ndarray], dict[str, np.ndarray]]:
+    bones = list(state.bones)
+    base_ids = {b.id for b in state.bones}
+    base_names = {b.name for b in state.bones}
+    name_to_id = {b.name: b.id for b in state.bones}
+    existing = base_ids | base_names
+    local_by_id = dict(state.local_by_id)
+    bind_by_id = dict(state.bind_by_id)
+    static_worlds = dict(state.static_world_by_id)
+    base_world, _ = build_skeleton(state.figure.nodes) if state.figure.nodes else ({}, {})
+    base_statics = {b.id: base_world[b.id] for b in state.bones if b.id in base_world}
+    extra_world: dict[str, np.ndarray] = {}
+    extra_parent_of: dict[str, str | None] = {}
+    extra_base_morph: dict[str, np.ndarray] = {}
+    remapped_skins: list[T.Skin | None] = []
+
+    for mesh in meshes:
+        skin = mesh.skin
+        if skin is None:
+            remapped_skins.append(None)
+            continue
+        missing = _missing_bone_ids(mesh, skin, existing)
+        for uid, parent, local_m, bind_m in _extra_bone_worlds(
+            mesh,
+            missing,
+            state,
+            base_ids,
+            name_to_id,
+            extra_world,
+            extra_parent_of,
+            extra_base_morph,
+            static_worlds,
+            base_statics,
+        ):
+            bones.append(T.Bone(id=uid, name=uid, parent=parent))
+            local_by_id[uid] = local_m
+            bind_by_id[uid] = bind_m
+        remapped_skins.append(_remap_joints(skin, missing))
+    return bones, remapped_skins, local_by_id, bind_by_id
+
+
+def write_multi_character(
+    state: DazCharacterState,
+    extra_meshes: list[ConformedMesh],
+    out_path: str,
+    *,
+    tex_size: int = 2048,
+    base_materials: dict[str, T.Material] | None = None,
+    morph_normals: bool = False,
+) -> dict:
+    bones, remapped_skins, local_by_id, bind_by_id = _combine_extra_bones(state, extra_meshes)
+    hidden_faces: set[int] = set()
+    for mesh in extra_meshes:
+        if mesh.geometry.graft:
+            hidden_faces.update(mesh.geometry.graft.hidden_polys)
+
+    grafts = [m for m in extra_meshes if m.geometry.graft and m.geometry.graft.vertex_pairs]
+    if grafts:
+        base_verts = _apply_root_to_points(state.root_local_trs, state.rest_vertices)
+        base_geom = state.figure.geometry
+        base_tri_lists, _ = _triangulate_faces(base_geom.faces, base_geom.material_groups)
+        base_normals = compute_normals(base_verts, np.array(base_tri_lists, dtype=np.int64))
+        for mesh in grafts:
+            weld: dict[int, np.ndarray] = {}
+            for gv, rv in mesh.geometry.graft.vertex_pairs:
+                if 0 <= rv < len(base_normals):
+                    weld[gv] = base_normals[rv].copy()
+            mesh.weld_normals = weld
+
+    body_arrays = _base_body_arrays(state, bones, morph_normals, hidden_faces or None)
+    specs: list[tuple[str, dict]] = [("Mesh", body_arrays)]
+    mesh_materials: list[dict[str, T.Material]] = [base_materials if base_materials is not None else state.materials]
+    for mesh, skin in zip(extra_meshes, remapped_skins):
+        mesh_materials.append(mesh.materials)
+        arrays = build_mesh_arrays(
+            state.figure,
+            mesh.uvset,
+            mesh.rest_vertices,
+            geometry=mesh.geometry,
+            skin=skin,
+            bones=bones,
+            morph_targets=mesh.morph_targets,
+            morph_normals=morph_normals,
+            weld_normals=mesh.weld_normals,
+        )
+        specs.append((mesh.name, arrays))
+    write_gltf_multi(
+        out_path,
+        _bin_path(out_path),
+        specs,
+        state,
+        tex_size=tex_size,
+        mesh_materials=mesh_materials,
+        bones=bones,
+        local_by_id=local_by_id,
+        bind_by_id=bind_by_id,
+    )
+    return {"vertices": len(state.rest_vertices), "meshes": len(specs), "bones": len(bones)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Minimal DAZ -> glTF exporter")
+    ap.add_argument("base", help="base figure/scene .dsf/.duf (library-relative or absolute)")
+    ap.add_argument(
+        "--object",
+        type=int,
+        default=0,
+        dest="object_index",
+        help="top-level scene object index to export (0..n-1)",
+    )
+    ap.add_argument("--list-objects", action="store_true", help="list top-level scene objects and exit")
+    ap.add_argument(
+        "--layer", action="append", default=[], help="arbitrary DAZ layer asset to apply after the base (repeatable)"
+    )
+    ap.add_argument(
+        "--conform",
+        action="append",
+        default=[],
+        help="clothing .dsf to conform to the base figure and export as an extra mesh",
+    )
+    ap.add_argument(
+        "--conform-edge-smooth",
+        type=float,
+        default=0.30,
+        help="topology-only Laplacian smoothing of conform transfer (0 disables)",
+    )
+    ap.add_argument(
+        "--conform-edge-smooth-iterations", type=int, default=8, help="Laplacian passes for --conform-edge-smooth"
+    )
+    ap.add_argument(
+        "--conform-edge-smooth-only",
+        action="append",
+        default=None,
+        help="only smooth conform meshes whose name contains this substring (repeatable; default: hair)",
+    )
+    ap.add_argument(
+        "--conform-edge-smooth-all",
+        action="store_true",
+        help="smooth all conform meshes, ignoring --conform-edge-smooth-only",
+    )
+    ap.add_argument(
+        "--out",
+        default="/tmp/daz_export/character.glb",
+        help="output path (.glb for single-file, or .gltf/.json for split files)",
+    )
+    ap.add_argument("--library", default=DEFAULT_LIBRARY)
+    ap.add_argument("--frame", type=float, default=0.0, help="animation frame sampled from layer presets")
+    ap.add_argument(
+        "--tex-size", type=int, default=2048, help="max texture dimension when embedding (0 disables textures)"
+    )
+    ap.add_argument(
+        "--single-primitive", action="store_true", help="export all faces as one glTF primitive (one material)"
+    )
+    ap.add_argument(
+        "--morph-normals", action="store_true", help="export morph-target NORMAL deltas (larger and slower)"
+    )
+    ap.add_argument("--verbose", action="store_true", help="print morph, pose, and geometry diagnostics")
+    args = ap.parse_args()
+
+    if args.list_objects:
+        char_data = load_daz_path(args.base, args.library)
+        for i, n in enumerate(top_level_scene_nodes(char_data)):
+            print(f"{i}  {n.get('id') or n.get('name')}  {n.get('url', '')}")
+        return
+
+    state = load_character_state(
+        args.base, args.layer, library=args.library, frame=args.frame, verbose=args.verbose, top_level_index=args.object_index
+    )
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+
+    is_scene = bool((state.char_data or {}).get("scene"))
+    base_fragment = scene_base_geometry_fragment(state) if is_scene else None
+    base_materials = collect_materials(state.char_data, base_fragment) if base_fragment else state.materials
+
+    edge_smooth = args.conform_edge_smooth if args.conform_edge_smooth > 0 else None
+    edge_iterations = max(1, args.conform_edge_smooth_iterations)
+    edge_only: tuple[str, ...]
+    if args.conform_edge_smooth_all:
+        edge_only = ()
+    elif args.conform_edge_smooth_only is not None:
+        edge_only = tuple(args.conform_edge_smooth_only)
+    else:
+        edge_only = ("hair",)
+
+    def smooth_for_name(name: str) -> float | None:
+        if edge_smooth is None or not edge_only:
+            return edge_smooth
+        lname = str(name).lower()
+        return edge_smooth if any(t.lower() in lname for t in edge_only) else None
+
+    extra: list[ConformedMesh] | None = None
+    if args.conform:
+        morph_state = scene_morph_state(state.char_data, state.library)
+        extra = [
+            load_conformed_clothing(
+                state,
+                path,
+                scene_data=state.char_data,
+                library=args.library,
+                frame=args.frame,
+                morph_state=morph_state,
+                edge_smooth=smooth_for_name(os.path.basename(path)),
+                edge_smooth_iterations=edge_iterations,
+            )
+            for path in args.conform
+        ]
+    elif is_scene:
+        extra = load_scene_conforms(
+            state,
+            frame=args.frame,
+            edge_smooth=edge_smooth,
+            edge_smooth_iterations=edge_iterations,
+            edge_smooth_only=edge_only,
+        )
+
+    if extra is not None:
+        write_multi_character(
+            state,
+            extra,
+            args.out,
+            tex_size=args.tex_size,
+            base_materials=base_materials,
+            morph_normals=args.morph_normals,
+        )
+    else:
+        write_character(
+            state,
+            args.out,
+            tex_size=args.tex_size,
+            single_primitive=args.single_primitive,
+            morph_normals=args.morph_normals,
+        )
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()
