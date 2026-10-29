@@ -638,14 +638,15 @@ def _gltf_pbr(
         mat["alphaMode"] = iray.alpha_mode
         if iray.alpha_mode == "MASK":
             mat["alphaCutoff"] = 0.5
+    exts: dict = {}
     if iray.transmission_factor is not None:
-        mat["extensions"] = {
-            "KHR_materials_transmission": {
-                "transmissionFactor": iray.transmission_factor,
-                "ior": iray.ior if iray.ior is not None else 1.0,
-                "thickness": iray.thickness if iray.thickness is not None else 0.0,
-            }
-        }
+        exts["KHR_materials_transmission"] = {"transmissionFactor": iray.transmission_factor}
+    if iray.ior is not None:
+        exts["KHR_materials_ior"] = {"ior": iray.ior}
+    if iray.ss_base_color is not None:
+        exts["KHR_materials_volume"] = {"baseColorTransmission": iray.ss_base_color}
+    if exts:
+        mat["extensions"] = exts
     return mat
 
 

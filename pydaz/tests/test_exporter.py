@@ -222,6 +222,107 @@ def test_write_character() -> None:
         assert [round(v, 6) for v in factor] == [0.8, 0.6, 0.5, 1.0]
 
 
+def _state_with_sss(weight: float | None) -> T.DazCharacterState:
+    state = make_state()
+    channels = [
+        T.MaterialChannel(
+            channel=T.Channel(
+                id="Translucency Color",
+                type="float_color",
+                value=[0.576, 0.192, 0.133],
+                current_value=[0.576, 0.192, 0.133],
+                image_file="/Runtime/Textures/SSS.jpg",
+            )
+        )
+    ]
+    if weight is not None:
+        channels.append(
+            T.MaterialChannel(
+                channel=T.Channel(id="Translucency Weight", type="float", value=weight, current_value=weight)
+            )
+        )
+    state.materials["Skin"] = T.Material(
+        id="Skin-1", url=T.DazUrl(), geometry=T.DazUrl(), groups=["Skin"], channels=channels
+    )
+    return state
+
+
+def test_sss_base_color_export() -> None:
+    state = _state_with_sss(0.5)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "sss.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        mat = gltf["materials"][0]
+        # weight 0.5 x the 3-channel color
+        assert [round(v, 3) for v in mat["extensions"]["KHR_materials_volume"]["baseColorTransmission"]] == [
+            0.288,
+            0.096,
+            0.067,
+        ]
+        assert "KHR_materials_volume" in gltf["extensionsUsed"]
+        assert "KHR_materials_transmission" not in (mat.get("extensions") or {})
+
+
+def test_sss_layer_off_when_weight_zero() -> None:
+    state = _state_with_sss(0.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "sss_off.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        assert "KHR_materials_volume" not in (gltf["materials"][0].get("extensions") or {})
+
+
+def test_collect_materials_merge() -> None:
+    from pydaz.daz_state import collect_materials
+
+    def scene_mat(mid: str, grp: str, cid: str, val: float) -> dict:
+        return {
+            "id": mid,
+            "url": "#Skin",
+            "groups": [grp],
+            "extra": [
+                {
+                    "type": "studio_material_channels",
+                    "channels": [{"channel": {"id": cid, "type": "float", "current_value": val}}],
+                }
+            ],
+        }
+
+    char_data = {
+        "material_library": [
+            {
+                "id": "Skin",
+                "url": "#Skin",
+                "extra": [
+                    {
+                        "type": "studio_material_channels",
+                        "channels": [
+                            {"channel": {"id": "Glossy Roughness", "type": "float", "value": 0.5}},
+                            {"channel": {"id": "Metallic Weight", "type": "float", "value": 0.25}},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "scene": {
+            "materials": [
+                scene_mat("Skin-1", "Skin", "Glossy Roughness", 0.9),
+                scene_mat("Skin-2", "Skin2", "Metallic Weight", 0.75),
+            ]
+        },
+    }
+    mats = collect_materials(char_data)
+    m1, m2 = mats["Skin"], mats["Skin2"]
+    assert m1.channel("Glossy Roughness").effective_value == 0.9  # scene wins
+    assert m1.channel("Metallic Weight").effective_value == 0.25  # library base
+    assert m2.channel("Glossy Roughness").effective_value == 0.5  # library base
+    m1.channel("Metallic Weight").value = 1.0
+    assert m2.channel("Metallic Weight").effective_value == 0.75  # no shared objects
+
+
 def test_write_multi_character() -> None:
     state = make_state()
     conformed = make_conformed()

@@ -25,6 +25,19 @@ def _scalar(mat: T.Material, *ids: str) -> float | None:
     return None
 
 
+def _scalar_raw(mat: T.Material, *ids: str) -> float | None:
+    """Scalar value even when a texture is attached (a global approximation
+    of a textured layer; the renderer takes scalar factors only)."""
+    for cid in ids:
+        ch = mat.channel(cid)
+        if ch is None:
+            continue
+        val = ch.effective_value
+        if isinstance(val, (int, float)):
+            return float(val)
+    return None
+
+
 def _vector(mat: T.Material, *ids: str) -> list[float] | None:
     for cid in ids:
         ch = mat.channel(cid)
@@ -32,6 +45,22 @@ def _vector(mat: T.Material, *ids: str) -> list[float] | None:
             continue
         val = ch.effective_value
         if isinstance(val, list):
+            rgb = [float(x) for x in val[:3]]
+            while len(rgb) < 3:
+                rgb.append(1.0)
+            return rgb
+    return None
+
+
+def _vector_raw(mat: T.Material, *ids: str) -> list[float] | None:
+    """Color channel value even when a texture is attached (the map is not
+    embedded; the value is the exported setting)."""
+    for cid in ids:
+        ch = mat.channel(cid)
+        if ch is None:
+            continue
+        val = ch.effective_value
+        if isinstance(val, list) and val:
             rgb = [float(x) for x in val[:3]]
             while len(rgb) < 3:
                 rgb.append(1.0)
@@ -71,11 +100,29 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
     if roughness is not None:
         roughness = min(max(roughness, 0.0), 1.0)
 
-    refraction_weight = _scalar(mat, "Refraction Weight")
+    refraction_weight = _scalar_raw(mat, "Refraction Weight")
     refraction_index = _scalar(mat, "Refraction Index")
     transmitted_distance = _scalar(mat, "Transmitted Measurement Distance")
     thin_walled = _scalar(mat, "Thin Walled")
     transmission_color = _vector(mat, "Refraction Color")
+
+    # Iray layered shading: each effect is a layer scaled by its weight
+    # (0 = off, 0..1 continuous); layers add non-energy-conservatively.
+    # One SSS lobe per material: the SSS section when its mode is on,
+    # else the translucency lobe. Export = weight x color, clamped to 1.
+    ss_mode = _scalar(mat, "SSS Mode")
+    if ss_mode is not None and ss_mode > 0.0:
+        ss_weight = _scalar(mat, "SSS Amount")
+        ss_base_color = _vector_raw(mat, "SSS Color")
+    else:
+        ss_weight = _scalar(mat, "Translucency Weight", "Subsurface Weight")
+        ss_base_color = _vector_raw(mat, "Translucency Color", "Subsurface Color")
+    if ss_base_color is None or ss_weight is None or ss_weight <= 0.0:
+        ss_base_color = None
+    else:
+        ss_base_color = [min(ss_weight * c, 1.0) for c in ss_base_color]
+        if max(ss_base_color) <= 0.0:
+            ss_base_color = None
 
     transmission_factor = None
     ior = None
@@ -102,4 +149,5 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
         transmission_color=transmission_color,
         ior=ior,
         thickness=thickness,
+        ss_base_color=ss_base_color,
     )

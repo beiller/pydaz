@@ -375,6 +375,7 @@ class IrayMaterial:
     transmission_color: list[float] | None = None
     ior: float | None = None
     thickness: float | None = None
+    ss_base_color: list[float] | None = None
 
 
 @dataclass

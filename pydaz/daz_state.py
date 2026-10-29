@@ -485,6 +485,28 @@ def evaluate_morphs(
     return values, node_deltas, keys, nodes
 
 
+def _channel_clone(src: T.Channel) -> T.Channel:
+    return T.Channel(
+        id=src.id,
+        type=src.type,
+        value=src.value,
+        current_value=src.current_value,
+        image_file=src.image_file,
+        image=src.image,
+    )
+
+
+def _merge_material_channels(dst: T.Material, base: T.Material) -> None:
+    """Append `base` channels to `dst`; channels already present in `dst` win."""
+    have = {mc.channel.id for mc in dst.channels}
+    for mc in base.channels:
+        if mc.channel.id in have:
+            continue
+        dst.channels.append(T.MaterialChannel(channel=_channel_clone(mc.channel)))
+    if dst.diffuse is None and base.diffuse is not None:
+        dst.diffuse = _copy_channel(base.diffuse)
+
+
 def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) -> dict[str, T.Material]:
     out: dict[str, T.Material] = {}
     if not char_data:
@@ -498,12 +520,11 @@ def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) 
 
     for m in (char_data.get("scene", {}) or {}).get("materials", []) or []:
         mm = S.parse_material(m)
-        if not mm.channels:
-            lib = lib_by_name.get(mm.url.fragment) or lib_by_name.get(mm.id.split("-")[0])
-            if lib is not None:
-                mm.channels = lib.channels
-                if not mm.shader_type:
-                    mm.shader_type = lib.shader_type
+        lib = lib_by_name.get(mm.url.fragment) or lib_by_name.get(mm.id.split("-")[0])
+        if lib is not None:
+            _merge_material_channels(mm, lib)
+            if not mm.shader_type:
+                mm.shader_type = lib.shader_type
         if fragment is not None and (mm.geometry.fragment or mm.geometry.asset_id) != fragment:
             continue
         for grp in mm.groups:
