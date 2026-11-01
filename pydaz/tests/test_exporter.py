@@ -222,6 +222,24 @@ def test_write_character() -> None:
         assert [round(v, 6) for v in factor] == [0.8, 0.6, 0.5, 1.0]
 
 
+def test_write_character_base_materials() -> None:
+    state = make_state()
+    override = T.Material(
+        id="Skin-2",
+        url=T.DazUrl(),
+        geometry=T.DazUrl(),
+        groups=["Skin"],
+        diffuse=T.Channel(id="diffuse", type="float", value=[0.1, 0.2, 0.3, 1.0]),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "base_mats.glb")
+        write_character(state, out, tex_size=0, base_materials={"Skin": override})
+        gltf, _ = read_glb(out)
+
+        factor = gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+        assert [round(v, 6) for v in factor] == [0.1, 0.2, 0.3, 1.0]
+
+
 def _state_with_sss(weight: float | None) -> T.DazCharacterState:
     state = make_state()
     channels = [
@@ -356,6 +374,96 @@ def test_write_multi_character() -> None:
 
         joints = accessor_values(gltf, bin_data, panty_prim["attributes"]["JOINTS_0"], np.uint16, 4)
         assert int(joints.max()) < summary["bones"]
+
+
+def _state_with_morphs() -> T.DazCharacterState:
+    state = make_state()
+    # lifts verts 2/3 out of plane so baked normals differ from rest normals
+    delta = np.array([[0, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 1]], dtype=np.float32)
+    state.morph_targets = [T.MorphTarget(name="Lift", position=delta, weight=0.5)]
+    return state
+
+
+def _quad_tris() -> np.ndarray:
+    return np.array([[0, 1, 2], [0, 2, 3]])
+
+
+def _baked_body(state: T.DazCharacterState) -> np.ndarray:
+    return (
+        state.rest_vertices.astype(np.float64)
+        + sum(t.position.astype(np.float64) * t.weight for t in state.morph_targets)
+    )
+
+
+def test_bake_morphs_character() -> None:
+    from pydaz.conform import compute_normals
+
+    state = _state_with_morphs()
+    baked = _baked_body(state)
+    expected_normals = compute_normals(baked, _quad_tris())
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "baked.glb")
+        write_character(state, out, tex_size=0, bake_morphs=True)
+        gltf, bin_data = read_glb(out)
+
+        mesh = gltf["meshes"][0]
+        prim = mesh["primitives"][0]
+        assert "targets" not in prim
+        assert "weights" not in mesh
+
+        positions = accessor_values(gltf, bin_data, prim["attributes"]["POSITION"], np.float32, 3)
+        assert np.allclose(positions, baked, atol=1e-4)
+
+        normals = accessor_values(gltf, bin_data, prim["attributes"]["NORMAL"], np.float32, 3)
+        rest = state.rest_vertices.astype(np.float64)
+        rest_normals = compute_normals(rest, _quad_tris())
+        assert np.allclose(normals, expected_normals, atol=1e-4)
+        # baked normals are a single recompute, not rest + weighted target-normal deltas
+        assert not np.allclose(normals, rest_normals, atol=1e-3)
+        target_delta = compute_normals(rest + state.morph_targets[0].position.astype(np.float64), _quad_tris()) - rest_normals
+        assert not np.allclose(normals, rest_normals + target_delta * 0.5, atol=1e-3)
+
+
+def test_bake_morphs_multi() -> None:
+    state = _state_with_morphs()
+    conformed = make_conformed()
+    conformed.morph_targets[0].position = np.array(
+        [[0, 0, 0], [0, 0, 1], [0, 0, 1], [0, 0, 2]], dtype=np.float32
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "multi_baked.glb")
+        write_multi_character(state, [conformed], out, tex_size=0, bake_morphs=True)
+        gltf, bin_data = read_glb(out)
+
+        body_prim = gltf["meshes"][0]["primitives"][0]
+        assert "targets" not in body_prim
+        assert "weights" not in gltf["meshes"][0]
+        body_pos = accessor_values(gltf, bin_data, body_prim["attributes"]["POSITION"], np.float32, 3)
+        assert np.allclose(body_pos, _baked_body(state), atol=1e-4)
+
+        cloth_prim = gltf["meshes"][1]["primitives"][0]
+        assert "targets" not in cloth_prim
+        assert "weights" not in gltf["meshes"][1]
+        cloth_pos = accessor_values(gltf, bin_data, cloth_prim["attributes"]["POSITION"], np.float32, 3)
+        cloth_baked = conformed.rest_vertices.astype(np.float64) + conformed.morph_targets[0].position.astype(np.float64)
+        assert np.allclose(cloth_pos, cloth_baked, atol=1e-4)
+
+
+def test_bake_morphs_graft_weld_normals() -> None:
+    from pydaz.conform import compute_normals
+
+    state = _state_with_morphs()
+    conformed = make_conformed()
+    conformed.geometry.graft = T.Graft(vertex_pairs=[(0, 0)])
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "graft_baked.glb")
+        write_multi_character(state, [conformed], out, tex_size=0, bake_morphs=True)
+        gltf, bin_data = read_glb(out)
+
+        expected_weld = compute_normals(_baked_body(state), _quad_tris())[0]
+        cloth_prim = gltf["meshes"][1]["primitives"][0]
+        normals = accessor_values(gltf, bin_data, cloth_prim["attributes"]["NORMAL"], np.float32, 3)
+        assert np.allclose(normals[0], expected_weld, atol=1e-4)
 
 
 def main() -> None:

@@ -196,6 +196,7 @@ def build_mesh_arrays(
     morph_normals: bool = False,
     weld_normals: dict[int, np.ndarray] | None = None,
     hidden_faces: set[int] | None = None,
+    bake_morphs: bool = False,
 ) -> dict:
     g = geometry or figure.geometry
     if g is None:
@@ -210,6 +211,13 @@ def build_mesh_arrays(
         skin = figure.skin
     bone_list = bones if bones is not None else figure.bones
     jw_base, ji_base = _skin_influences(n_verts, skin, bone_list)
+
+    if bake_morphs and morph_targets:
+        # Normals are non-linear in position, so a baked mesh needs one
+        # recompute on the baked positions, not a sum of per-target deltas.
+        verts_m = verts_m + sum(
+            np.asarray(t.position, dtype=np.float64) * t.weight for t in morph_targets
+        )
 
     full_tris = np.array(_triangulate_faces(full_g.faces, full_g.material_groups)[0], dtype=np.int64)
     norms_base = compute_normals(verts_m, full_tris)
@@ -230,7 +238,7 @@ def build_mesh_arrays(
     groups = [(name, slot[np.vstack(arrs)].ravel().astype(idx_dtype)) for name, arrs in group_corner_tris.items()]
 
     targets: list[dict] = []
-    if morph_targets:
+    if morph_targets and not bake_morphs:
         for mt in morph_targets:
             target: dict = {
                 "name": mt.name,
@@ -658,6 +666,7 @@ def write_gltf(
     *,
     tex_size: int = DEFAULT_TEX_SIZE,
     single_primitive: bool = False,
+    base_materials: dict[str, T.Material] | None = None,
 ) -> dict:
     bones = state.bones
     local_by_id = dict(state.local_by_id)
@@ -676,7 +685,7 @@ def write_gltf(
     else:
         pose_local_by_id = state.pose_local_by_id
     library = state.library
-    materials_by_group = state.materials
+    materials_by_group = base_materials if base_materials is not None else state.materials
     root_pose_trs = state.root_pose_trs
     writer = _ViewWriter()
     images: list[dict] = []
@@ -777,6 +786,7 @@ def _base_body_arrays(
     bones: list[T.Bone],
     morph_normals: bool,
     hidden_faces: set[int] | None = None,
+    bake_morphs: bool = False,
 ) -> dict:
     root_m = state.root_local_trs
     base_verts = _apply_root_to_points(root_m, state.rest_vertices)
@@ -792,6 +802,7 @@ def _base_body_arrays(
         morph_targets=base_morphs,
         morph_normals=morph_normals,
         hidden_faces=hidden_faces,
+        bake_morphs=bake_morphs,
     )
 
 
@@ -802,9 +813,19 @@ def write_character(
     tex_size: int = DEFAULT_TEX_SIZE,
     single_primitive: bool = False,
     morph_normals: bool = False,
+    bake_morphs: bool = False,
+    base_materials: dict[str, T.Material] | None = None,
 ) -> dict:
-    arrays = _base_body_arrays(state, state.bones, morph_normals)
-    write_gltf(out_path, _bin_path(out_path), arrays, state, tex_size=tex_size, single_primitive=single_primitive)
+    arrays = _base_body_arrays(state, state.bones, morph_normals, bake_morphs=bake_morphs)
+    write_gltf(
+        out_path,
+        _bin_path(out_path),
+        arrays,
+        state,
+        tex_size=tex_size,
+        single_primitive=single_primitive,
+        base_materials=base_materials,
+    )
     faces = len(state.figure.geometry.faces) if state.figure.geometry else 0
     return {"vertices": len(state.rest_vertices), "faces": faces, "bones": len(state.bones)}
 
@@ -1112,6 +1133,7 @@ def write_multi_character(
     tex_size: int = DEFAULT_TEX_SIZE,
     base_materials: dict[str, T.Material] | None = None,
     morph_normals: bool = False,
+    bake_morphs: bool = False,
 ) -> dict:
     bones, remapped_skins, local_by_id, bind_by_id = _combine_extra_bones(state, extra_meshes)
     hidden_faces: set[int] = set()
@@ -1122,6 +1144,9 @@ def write_multi_character(
     grafts = [m for m in extra_meshes if m.geometry.graft and m.geometry.graft.vertex_pairs]
     if grafts:
         base_verts = _apply_root_to_points(state.root_local_trs, state.rest_vertices)
+        if bake_morphs:
+            for t in state.morph_targets:
+                base_verts = base_verts + _apply_root_to_vectors(state.root_local_trs, t.position) * t.weight
         base_geom = state.figure.geometry
         base_tri_lists, _ = _triangulate_faces(base_geom.faces, base_geom.material_groups)
         base_normals = compute_normals(base_verts, np.array(base_tri_lists, dtype=np.int64))
@@ -1132,7 +1157,7 @@ def write_multi_character(
                     weld[gv] = base_normals[rv].copy()
             mesh.weld_normals = weld
 
-    body_arrays = _base_body_arrays(state, bones, morph_normals, hidden_faces or None)
+    body_arrays = _base_body_arrays(state, bones, morph_normals, hidden_faces or None, bake_morphs=bake_morphs)
     specs: list[tuple[str, dict]] = [("Mesh", body_arrays)]
     mesh_materials: list[dict[str, T.Material]] = [base_materials if base_materials is not None else state.materials]
     for mesh, skin in zip(extra_meshes, remapped_skins):
@@ -1147,6 +1172,7 @@ def write_multi_character(
             morph_targets=mesh.morph_targets,
             morph_normals=morph_normals,
             weld_normals=mesh.weld_normals,
+            bake_morphs=bake_morphs,
         )
         specs.append((mesh.name, arrays))
     write_gltf_multi(
@@ -1219,6 +1245,17 @@ def main() -> None:
     ap.add_argument(
         "--morph-normals", action="store_true", help="export morph-target NORMAL deltas (larger and slower)"
     )
+    ap.add_argument(
+        "--bake-morphs",
+        action="store_true",
+        help="bake weighted morphs into the base mesh positions and drop morph targets "
+        "(normals are recomputed on the baked positions)",
+    )
+    ap.add_argument(
+        "--base-only",
+        action="store_true",
+        help="export only the base figure mesh (skip conforming clothing/hair and grafts; wins over --conform)",
+    )
     ap.add_argument("--verbose", action="store_true", help="print morph, pose, and geometry diagnostics")
     args = ap.parse_args()
 
@@ -1254,7 +1291,7 @@ def main() -> None:
         return edge_smooth if any(t.lower() in lname for t in edge_only) else None
 
     extra: list[ConformedMesh] | None = None
-    if args.conform:
+    if args.conform and not args.base_only:
         morph_state = scene_morph_state(state.char_data, state.library)
         extra = [
             load_conformed_clothing(
@@ -1269,7 +1306,7 @@ def main() -> None:
             )
             for path in args.conform
         ]
-    elif is_scene:
+    elif is_scene and not args.base_only:
         extra = load_scene_conforms(
             state,
             frame=args.frame,
@@ -1286,6 +1323,7 @@ def main() -> None:
             tex_size=args.tex_size,
             base_materials=base_materials,
             morph_normals=args.morph_normals,
+            bake_morphs=args.bake_morphs,
         )
     else:
         write_character(
@@ -1294,6 +1332,8 @@ def main() -> None:
             tex_size=args.tex_size,
             single_primitive=args.single_primitive,
             morph_normals=args.morph_normals,
+            bake_morphs=args.bake_morphs,
+            base_materials=base_materials,
         )
     print(f"wrote {args.out}")
 
