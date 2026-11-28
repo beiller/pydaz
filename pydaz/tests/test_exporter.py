@@ -293,6 +293,72 @@ def test_sss_layer_off_when_weight_zero() -> None:
         assert "KHR_materials_volume" not in (gltf["materials"][0].get("extensions") or {})
 
 
+def _state_with_refraction(cutout_value: float | None, cutout_texture: bool) -> T.DazCharacterState:
+    state = make_state()
+    channels = [
+        T.MaterialChannel(channel=T.Channel(id="Refraction Weight", type="float", value=0.6, current_value=0.6)),
+        T.MaterialChannel(channel=T.Channel(id="Refraction Index", type="float", value=1.38, current_value=1.38)),
+    ]
+    if cutout_value is not None:
+        channels.append(
+            T.MaterialChannel(
+                channel=T.Channel(
+                    id="Cutout Opacity",
+                    type="float",
+                    value=cutout_value,
+                    current_value=cutout_value,
+                    image_file="/Runtime/Textures/Cutout.jpg" if cutout_texture else "",
+                )
+            )
+        )
+    state.materials["Skin"] = T.Material(
+        id="Skin-1", url=T.DazUrl(), geometry=T.DazUrl(), groups=["Skin"], channels=channels
+    )
+    return state
+
+
+def test_transmission_suppressed_by_cutout_texture() -> None:
+    # A cutout opacity map makes the material non-opaque (BLEND); transmission
+    # models a solid volume, so it must be suppressed (e.g. DAZ hair assets).
+    state = _state_with_refraction(cutout_value=1.2, cutout_texture=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "cutout_tex.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        mat = gltf["materials"][0]
+        assert mat.get("alphaMode") == "BLEND"
+        assert "KHR_materials_transmission" not in (mat.get("extensions") or {})
+        assert "KHR_materials_ior" not in (mat.get("extensions") or {})
+
+
+def test_transmission_suppressed_by_cutout_scalar() -> None:
+    state = _state_with_refraction(cutout_value=0.5, cutout_texture=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "cutout_scalar.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        mat = gltf["materials"][0]
+        assert mat.get("alphaMode") == "BLEND"
+        assert "KHR_materials_transmission" not in (mat.get("extensions") or {})
+
+
+def test_transmission_exported_when_opaque() -> None:
+    # Control: refraction on an opaque material (cutout = 1.0, no texture) keeps glass.
+    state = _state_with_refraction(cutout_value=1.0, cutout_texture=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "glass.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        mat = gltf["materials"][0]
+        assert mat.get("alphaMode", "OPAQUE") == "OPAQUE"
+        ext = mat.get("extensions") or {}
+        assert ext["KHR_materials_transmission"]["transmissionFactor"] == 0.6
+        assert ext["KHR_materials_ior"]["ior"] == 1.38
+
+
 def test_collect_materials_merge() -> None:
     from pydaz.daz_state import collect_materials
 

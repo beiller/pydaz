@@ -120,14 +120,17 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
     if ss_base_color is None or ss_weight is None or ss_weight <= 0.0:
         ss_base_color = None
     else:
-        ss_base_color = [min(ss_weight * c, 1.0) for c in ss_base_color]
+        global_ss_scale = 0.5 # turn down the effect globally
+        ss_base_color = [min(ss_weight * c * global_ss_scale, 1.0) for c in ss_base_color]
         if max(ss_base_color) <= 0.0:
             ss_base_color = None
 
+    # Transmission models light passing through a solid volume; a cutout
+    # (masked/blended) surface cannot refract, so it disables transmission.
     transmission_factor = None
     ior = None
     thickness = None
-    if refraction_weight is not None and refraction_weight > 0.0:
+    if refraction_weight is not None and refraction_weight > 0.0 and alpha_mode == "OPAQUE":
         transmission_factor = min(max(refraction_weight, 0.0), 1.0)
         ior = refraction_index if refraction_index is not None else 1.0
         thickness = 0.0 if thin_walled else (transmitted_distance if transmitted_distance is not None else 0.0)
