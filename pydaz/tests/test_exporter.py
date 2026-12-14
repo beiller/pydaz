@@ -3,6 +3,7 @@
 Run:  python3 -m pydaz.tests.test_exporter   (or pytest)
 """
 
+import io
 import json
 import os
 import struct
@@ -15,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from pydaz import data_types as T
 from pydaz import daz_schema as S
-from pydaz.exporters.gltf_min import write_character, write_multi_character
+from pydaz.exporters.gltf_min import _graft_only, write_character, write_multi_character
 
 
 def _figure_doc() -> dict:
@@ -93,10 +94,13 @@ def _uvset_doc() -> dict:
     }
 
 
-def make_state() -> T.DazCharacterState:
-    figure = S.parse_daz(_figure_doc())
-    uvset = S.parse_daz(_uvset_doc())
-    verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+def make_state(
+    doc: dict | None = None, uvset_doc: dict | None = None, verts: np.ndarray | None = None
+) -> T.DazCharacterState:
+    figure = S.parse_daz(doc or _figure_doc())
+    uvset = S.parse_daz(uvset_doc or _uvset_doc())
+    if verts is None:
+        verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
     bones = figure.bones
     mat = T.Material(
         id="Skin-1",
@@ -153,6 +157,32 @@ def make_conformed() -> T.ConformedMesh:
         morph_targets=[T.MorphTarget(name="Fit", position=np.zeros((4, 3), dtype=np.float32), weight=1.0)],
         materials={},
     )
+
+
+def _figure_doc_two_faces() -> dict:
+    """Figure with two adjacent quads so a graft can hide one face and leave the body non-empty."""
+    doc = _figure_doc()
+    geom = doc["geometry_library"][0]
+    geom["vertices"] = {"values": [[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 1, 0], [1, 1, 0], [2, 1, 0]]}
+    geom["polylist"] = {"values": [[0, 0, 0, 1, 4, 3], [1, 0, 1, 2, 5, 4]]}
+    skin = doc["modifier_library"][0]["skin"]
+    skin["vertex_count"] = 6
+    skin["joints"][0]["node_weights"] = {
+        "values": [[0, 1.0], [1, 1.0], [2, 1.0], [3, 1.0], [4, 1.0], [5, 1.0]]
+    }
+    skin["joints"][1]["node_weights"] = {"values": [[2, 0.5], [3, 0.5], [4, 0.5], [5, 0.5]]}
+    return doc
+
+
+def _uvset_doc_six() -> dict:
+    doc = _uvset_doc()
+    doc["uv_set_library"][0]["uvs"] = {"values": [[i / 5, 0] for i in range(6)]}
+    return doc
+
+
+def _state_two_faces() -> T.DazCharacterState:
+    verts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 1, 0], [1, 1, 0], [2, 1, 0]], dtype=np.float32)
+    return make_state(_figure_doc_two_faces(), _uvset_doc_six(), verts)
 
 
 def read_glb(path: str) -> tuple[dict, bytes]:
@@ -359,6 +389,196 @@ def test_transmission_exported_when_opaque() -> None:
         assert ext["KHR_materials_ior"]["ior"] == 1.38
 
 
+def _state_channels(channels: list[T.Channel]) -> T.DazCharacterState:
+    state = make_state()
+    state.materials["Skin"] = T.Material(
+        id="Skin-1",
+        url=T.DazUrl(),
+        geometry=T.DazUrl(),
+        groups=["Skin"],
+        diffuse=T.Channel(id="diffuse", type="float", value=[0.8, 0.6, 0.5, 1.0]),
+        channels=[T.MaterialChannel(channel=c) for c in channels],
+    )
+    return state
+
+
+def _chan(cid: str, value=None, image_file: str = "") -> T.Channel:
+    return T.Channel(id=cid, type="float", value=value, current_value=value, image_file=image_file)
+
+
+def _ramp_png(path: str, size: int = 64):
+    from PIL import Image
+
+    arr = np.tile(np.linspace(0, 255, size, dtype=np.uint8), (size, 1))
+    Image.fromarray(arr, "L").save(path)
+    return path
+
+
+def _image_bytes(gltf: dict, bin_data: bytes, image_idx: int) -> bytes:
+    bv = gltf["bufferViews"][gltf["images"][image_idx]["bufferView"]]
+    off = bv.get("byteOffset", 0)
+    return bin_data[off : off + bv["byteLength"]]
+
+
+def test_roughness_from_dual_lobe_specular() -> None:
+    # DAZ skin: the glossy layer is off (Glossy Roughness 0) and all specular lives
+    # in the dual-lobe layer, so roughness must come from Specular Lobe 1 Roughness.
+    state = _state_channels(
+        [
+            _chan("Dual Lobe Specular Weight", 0.119),
+            _chan("Specular Lobe 1 Roughness", 0.498),
+            _chan("Glossy Layered Weight", 0.0),
+            _chan("Glossy Roughness", 0.0),
+        ]
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "rough.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+        assert round(gltf["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"], 3) == 0.498
+
+
+def test_matte_when_no_specular_layers() -> None:
+    state = _state_channels(
+        [_chan("Dual Lobe Specular Weight", 0.0), _chan("Glossy Layered Weight", 0.0), _chan("Glossy Roughness", 0.0)]
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "matte.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+        assert gltf["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"] == 0.8
+
+
+def test_roughness_map_exported() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rough_map = _ramp_png(os.path.join(tmp, "rough.png"))
+        state = _state_channels(
+            [_chan("Dual Lobe Specular Weight", 1.0), _chan("Specular Lobe 1 Roughness", 0.7, image_file=rough_map)]
+        )
+        out = os.path.join(tmp, "orm.glb")
+        write_character(state, out, tex_size=32)
+        gltf, bin_data = read_glb(out)
+
+        pbr = gltf["materials"][0]["pbrMetallicRoughness"]
+        src = gltf["textures"][pbr["metallicRoughnessTexture"]["index"]]["source"]
+        assert gltf["images"][src]["name"] == "rough_ORM"
+        # a roughness map keeps its channel multiplier, metallic stays unset
+        assert pbr["roughnessFactor"] == 0.7 and pbr["metallicFactor"] == 1.0
+
+        im = Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src)))
+        arr = np.asarray(im)
+        assert arr.shape[2] == 3
+        assert int(arr[:, :, 0].max()) == 0
+        assert abs(int(arr[:, :, 1].mean()) - 127) < 8
+        assert int(arr[:, :, 2].max()) == 0
+
+
+def test_gloss_map_inverted_to_roughness() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gloss_map = _ramp_png(os.path.join(tmp, "gloss.png"))
+        state = _state_channels(
+            [
+                _chan("Dual Lobe Specular Weight", 1.0),
+                _chan("Dual Lobe Specular Reflectivity", 0.5, image_file=gloss_map),
+            ]
+        )
+        out = os.path.join(tmp, "gloss.glb")
+        write_character(state, out, tex_size=32)
+        gltf, bin_data = read_glb(out)
+
+        pbr = gltf["materials"][0]["pbrMetallicRoughness"]
+        src = gltf["textures"][pbr["metallicRoughnessTexture"]["index"]]["source"]
+        assert pbr["roughnessFactor"] == 1.0
+        arr = np.asarray(Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src))))
+        # white gloss (shiny) must become low roughness: the ramp runs backwards
+        assert int(arr[0, 0, 1]) > int(arr[0, -1, 1])
+
+
+def test_image_library_ref_resolved() -> None:
+    # DAZ stores some textures as '#id' keys into the scene image_library, not as paths.
+    from pydaz.daz_state import collect_materials
+
+    doc = {
+        "image_library": [{"id": "EyeTex 1-2", "map": [{"url": "/Runtime/Textures/eye.jpg"}]}],
+        "scene": {
+            "materials": [
+                {
+                    "id": "Irises-1",
+                    "url": "#Irises",
+                    "geometry": "#geometry",
+                    "groups": ["Irises"],
+                    "diffuse": {
+                        "channel": {
+                            "id": "diffuse",
+                            "type": "float_color",
+                            "value": [0.9, 0.2, 0.2],
+                            "image": "#EyeTex%201-2",
+                        }
+                    },
+                }
+            ]
+        },
+    }
+    mats = collect_materials(doc)
+    assert mats["Irises"].diffuse.image == "/Runtime/Textures/eye.jpg"
+
+
+def test_unresolved_image_ref_falls_back_to_tint() -> None:
+    from pydaz.iray_material import iray_material
+
+    mat = T.Material(
+        id="Irises-1",
+        url=T.DazUrl(),
+        geometry=T.DazUrl(),
+        groups=["Irises"],
+        diffuse=T.Channel(id="diffuse", type="float_color", value=[0.9, 0.2, 0.2], image="#Missing-1"),
+    )
+    iray = iray_material(mat)
+    assert iray.base_color == ""
+    assert [round(v, 3) for v in iray.base_color_factor] == [0.9, 0.2, 0.2, 1.0]
+
+
+def _state_group(group: str, channels: list[T.Channel]) -> T.DazCharacterState:
+    doc = _figure_doc()
+    doc["geometry_library"][0]["polygon_material_groups"] = {"values": [group]}
+    state = make_state(doc)
+    state.materials = {
+        group: T.Material(
+            id=f"{group}-1",
+            url=T.DazUrl(),
+            geometry=T.DazUrl(),
+            groups=[group],
+            channels=[T.MaterialChannel(channel=c) for c in channels],
+        )
+    }
+    return state
+
+
+def test_eye_shells_export_as_glass() -> None:
+    # authored with refraction off and a cutout map; cornea/tear film are always glass
+    for group, ior in (("Cornea", 1.376), ("EyeMoisture", 1.337), ("Eye Moisture Left", 1.337)):
+        state = _state_group(
+            group,
+            [_chan("Refraction Weight", 0.0), _chan("Cutout Opacity", 0.5, image_file="/Runtime/Textures/Cut.jpg")],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "eye.glb")
+            write_character(state, out, tex_size=0)
+            gltf, _ = read_glb(out)
+
+            mat = gltf["materials"][0]
+            assert mat.get("alphaMode", "OPAQUE") == "OPAQUE"
+            ext = mat.get("extensions") or {}
+            assert ext["KHR_materials_transmission"]["transmissionFactor"] == 1.0
+            assert ext["KHR_materials_ior"]["ior"] == ior
+            assert mat["pbrMetallicRoughness"]["roughnessFactor"] == 0.05
+            assert "baseColorTexture" not in mat["pbrMetallicRoughness"]
+
+
 def test_collect_materials_merge() -> None:
     from pydaz.daz_state import collect_materials
 
@@ -530,6 +750,56 @@ def test_bake_morphs_graft_weld_normals() -> None:
         cloth_prim = gltf["meshes"][1]["primitives"][0]
         normals = accessor_values(gltf, bin_data, cloth_prim["attributes"]["NORMAL"], np.float32, 3)
         assert np.allclose(normals[0], expected_weld, atol=1e-4)
+
+
+def test_graft_weld_weights_copied_from_base() -> None:
+    state = make_state()
+    conformed = make_conformed()
+    # graft v2 welds to base v2, which blends hip+spine; the graft skin weights v2 to hip only
+    conformed.geometry.graft = T.Graft(vertex_pairs=[(2, 2)])
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "graft_weld.glb")
+        write_multi_character(state, [conformed], out, tex_size=0)
+        gltf, bin_data = read_glb(out)
+
+        body_prim = gltf["meshes"][0]["primitives"][0]
+        graft_prim = gltf["meshes"][1]["primitives"][0]
+        body_j = accessor_values(gltf, bin_data, body_prim["attributes"]["JOINTS_0"], np.uint16, 4)
+        body_w = accessor_values(gltf, bin_data, body_prim["attributes"]["WEIGHTS_0"], np.float32, 4)
+        graft_j = accessor_values(gltf, bin_data, graft_prim["attributes"]["JOINTS_0"], np.uint16, 4)
+        graft_w = accessor_values(gltf, bin_data, graft_prim["attributes"]["WEIGHTS_0"], np.float32, 4)
+
+        # weld vertex must carry the base vertex's influences (hip+spine blend), not the graft skin's
+        assert np.array_equal(graft_j[2], body_j[2])
+        assert np.allclose(graft_w[2], body_w[2], atol=1e-4)
+        assert len(np.nonzero(graft_w[2])[0]) == 2
+        # non-weld graft vertices keep their own skin weights (v3 is not welded)
+        assert not np.array_equal(graft_j[3], body_j[3]) or not np.allclose(graft_w[3], body_w[3])
+
+
+def test_graft_only_filter() -> None:
+    cloth = make_conformed()
+    graft = make_conformed()
+    graft.name = "Graft"
+    graft.geometry.graft = T.Graft(vertex_pairs=[(0, 0)], hidden_polys=[1])
+    kept = _graft_only([cloth, graft])
+    assert [m.name for m in kept] == ["Graft"]
+    assert _graft_only([]) == []
+
+
+def test_write_multi_character_graft_hidden_faces() -> None:
+    state = _state_two_faces()
+    conformed = make_conformed()
+    conformed.geometry.graft = T.Graft(vertex_pairs=[(0, 0)], hidden_polys=[1])
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "graft_only.glb")
+        summary = write_multi_character(state, [conformed], out, tex_size=0)
+        gltf, _ = read_glb(out)
+
+        assert summary["meshes"] == 2
+        body_prim = gltf["meshes"][0]["primitives"][0]
+        # base has two quads (4 tris / 12 indices); the graft hides face 1, leaving one quad
+        assert gltf["accessors"][body_prim["indices"]]["count"] == 6
 
 
 def main() -> None:

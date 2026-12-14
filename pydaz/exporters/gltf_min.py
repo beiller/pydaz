@@ -195,6 +195,7 @@ def build_mesh_arrays(
     morph_targets: list[MorphTarget] | None = None,
     morph_normals: bool = False,
     weld_normals: dict[int, np.ndarray] | None = None,
+    weld_weights: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
     hidden_faces: set[int] | None = None,
     bake_morphs: bool = False,
 ) -> dict:
@@ -211,6 +212,13 @@ def build_mesh_arrays(
         skin = figure.skin
     bone_list = bones if bones is not None else figure.bones
     jw_base, ji_base = _skin_influences(n_verts, skin, bone_list)
+    # Graft weld vertices must deform exactly like the base vertex they merge with, so
+    # their skin influences are replaced by the base vertex's (applied before src_of_out
+    # so UV-duplicated copies of a weld vertex inherit them).
+    if weld_weights:
+        for gv, (ji, jw) in weld_weights.items():
+            ji_base[gv] = ji
+            jw_base[gv] = jw
 
     if bake_morphs and morph_targets:
         # Normals are non-linear in position, so a baked mesh needs one
@@ -514,6 +522,65 @@ def _fit_image(im: Image.Image, tex_size: int) -> Image.Image:
     return im
 
 
+def embed_roughness_metallic(
+    rough_path: str,
+    invert_rough: bool,
+    rough_factor: float,
+    metal_path: str,
+    metal_factor: float,
+    buf: bytearray,
+    views: list,
+    accessors: list,
+    images: list,
+    tex_size: int,
+) -> int:
+    """glTF metallicRoughness texture: G = roughness, B = metallic, both linear."""
+    from PIL import Image, ImageOps
+
+    def band(path: str):
+        if not path:
+            return None
+        im = Image.open(path)
+        im.draft("L", (tex_size, tex_size))
+        im = _fit_image(im.convert("L"), tex_size)
+        return ImageOps.invert(im) if invert_rough else im
+
+    rough_band = band(rough_path)
+    metal_band = band(metal_path)
+    src = rough_band or metal_band
+    size = src.size if src is not None else (max(1, int(tex_size)), max(1, int(tex_size)))
+
+    def fill(b, const: float) -> Image.Image:
+        if b is None:
+            return Image.new("L", size, int(round(min(max(const, 0.0), 1.0) * 255.0)))
+        return b if b.size == size else b.resize(size, Image.LANCZOS)
+
+    im = Image.merge(
+        "RGB",
+        (
+            Image.new("L", size, 0),
+            fill(rough_band, rough_factor),
+            fill(metal_band, metal_factor),
+        ),
+    )
+
+    bio = io.BytesIO()
+    im.save(bio, "PNG")
+    raw = bio.getvalue()
+    off = _pad(buf, 4)
+    buf.extend(raw)
+    views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw)})
+    accessors.append({"bufferView": len(views) - 1, "componentType": 5121, "count": len(raw), "type": "SCALAR"})
+    images.append(
+        {
+            "name": os.path.splitext(os.path.basename(rough_path or metal_path))[0] + "_ORM",
+            "mimeType": "image/png",
+            "bufferView": len(views) - 1,
+        }
+    )
+    return len(images) - 1
+
+
 def embed_texture(
     base_path: str, alpha_path: str, buf: bytearray, views: list, accessors: list, images: list, tex_size: int
 ) -> int:
@@ -583,6 +650,36 @@ def group_color(name: str | None, idx: int) -> tuple[float, float, float]:
     return (r, g, b)
 
 
+# Eye shells are authored inconsistently across products (refraction off, cutout maps,
+# SSS on), but they are always the cornea / tear film, so they export as plain glass.
+EYE_GLASS = (("cornea", 1.376), ("moist", 1.337))
+
+
+def _eye_glass(iray: T.IrayMaterial, name: str | None) -> T.IrayMaterial:
+    lname = (name or "").lower()
+    ior = next((i for key, i in EYE_GLASS if key in lname), None)
+    if ior is None:
+        return iray
+    return dataclasses.replace(
+        iray,
+        base_color="",
+        base_color_factor=[1.0, 1.0, 1.0, 1.0],
+        alpha="",
+        alpha_mode="OPAQUE",
+        alpha_factor=1.0,
+        normal="",
+        metallic_factor=0.0,
+        roughness_factor=0.05,
+        roughness_map="",
+        metallic_map="",
+        transmission_factor=1.0,
+        transmission_color=[1.0, 1.0, 1.0],
+        ior=ior,
+        thickness=0.0,
+        ss_base_color=None,
+    )
+
+
 def _extensions_used(materials: list[dict]) -> list[str]:
     exts: set[str] = set()
     for m in materials:
@@ -601,9 +698,9 @@ def _gltf_pbr(
     accessors: list,
     images: list,
     textures: list,
-    img_cache: dict[tuple[str, str], int],
+    img_cache: dict[tuple, int],
 ) -> dict:
-    iray = iray_material(mat_def)
+    iray = _eye_glass(iray_material(mat_def), name)
     base_full = ""
     alpha_full = ""
     if tex_size > 0:
@@ -618,7 +715,7 @@ def _gltf_pbr(
     }
     tex_idx = None
     if base_full or alpha_full:
-        key = (base_full, alpha_full)
+        key = ("pbr", base_full, alpha_full)
         if key in img_cache:
             tex_idx = img_cache[key]
         else:
@@ -640,6 +737,38 @@ def _gltf_pbr(
             base_factor = [color[0], color[1], color[2], 1.0]
     alpha = iray.alpha_factor if iray.alpha_factor is not None else base_factor[3]
     pbr["baseColorFactor"] = [base_factor[0] * tint[0], base_factor[1] * tint[1], base_factor[2] * tint[2], alpha]
+
+    orm_idx = None
+    if tex_size > 0 and (iray.roughness_map or iray.metallic_map):
+        rough_full = resolve_path(iray.roughness_map, library, required=False) if iray.roughness_map else ""
+        metal_full = resolve_path(iray.metallic_map, library, required=False) if iray.metallic_map else ""
+        rough_full = rough_full or ""
+        metal_full = metal_full or ""
+        if rough_full or metal_full:
+            key = ("orm", rough_full, metal_full, iray.roughness_map_is_gloss)
+            if key in img_cache:
+                orm_idx = img_cache[key]
+            else:
+                orm_idx = embed_roughness_metallic(
+                    rough_full,
+                    iray.roughness_map_is_gloss,
+                    0.8 if iray.roughness_factor is None else iray.roughness_factor,
+                    metal_full,
+                    0.0 if iray.metallic_factor is None else iray.metallic_factor,
+                    buf,
+                    views,
+                    accessors,
+                    images,
+                    tex_size,
+                )
+                img_cache[key] = orm_idx
+    if orm_idx is not None:
+        textures.append({"source": orm_idx})
+        pbr["metallicRoughnessTexture"] = {"index": len(textures) - 1}
+        # an inverted gloss map already is the roughness; a roughness map keeps its
+        # channel multiplier (Iray scales the map by the channel value, glTF too)
+        pbr["roughnessFactor"] = 1.0 if iray.roughness_map_is_gloss else iray.roughness_map_factor
+        pbr["metallicFactor"] = 1.0
 
     mat: dict = {"name": name or f"group{mat_count}", "pbrMetallicRoughness": pbr}
     if iray.alpha_mode != "OPAQUE":
@@ -690,7 +819,7 @@ def write_gltf(
     writer = _ViewWriter()
     images: list[dict] = []
     textures: list[dict] = []
-    img_cache: dict[tuple[str, str], int] = {}
+    img_cache: dict[tuple, int] = {}
 
     attrs, target_defs, primitive_targets = _mesh_attribute_views(writer, arrays)
 
@@ -848,7 +977,7 @@ def write_gltf_multi(
     images: list[dict] = []
     textures: list[dict] = []
     materials: list[dict] = []
-    img_cache: dict[tuple[str, str], int] = {}
+    img_cache: dict[tuple, int] = {}
     mat_cache: dict[tuple[int, str | None], int] = {}
 
     def material_index(mesh_idx: int, group_name: str | None) -> int:
@@ -1125,6 +1254,11 @@ def _combine_extra_bones(
     return bones, remapped_skins, local_by_id, bind_by_id
 
 
+def _graft_only(meshes: list[ConformedMesh]) -> list[ConformedMesh]:
+    """Keep only meshes whose geometry declares a graft block."""
+    return [m for m in meshes if m.geometry.graft is not None]
+
+
 def write_multi_character(
     state: DazCharacterState,
     extra_meshes: list[ConformedMesh],
@@ -1150,12 +1284,18 @@ def write_multi_character(
         base_geom = state.figure.geometry
         base_tri_lists, _ = _triangulate_faces(base_geom.faces, base_geom.material_groups)
         base_normals = compute_normals(base_verts, np.array(base_tri_lists, dtype=np.int64))
+        # Base bones keep their indices in the combined `bones` list, so these joint
+        # indices are directly valid in a graft mesh's JOINTS_0.
+        base_jw, base_ji = _skin_influences(len(state.rest_vertices), state.figure.skin, bones)
         for mesh in grafts:
             weld: dict[int, np.ndarray] = {}
+            weld_w: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             for gv, rv in mesh.geometry.graft.vertex_pairs:
-                if 0 <= rv < len(base_normals):
+                if 0 <= gv < len(mesh.rest_vertices) and 0 <= rv < len(base_normals):
                     weld[gv] = base_normals[rv].copy()
+                    weld_w[gv] = (base_ji[rv].copy(), base_jw[rv].copy())
             mesh.weld_normals = weld
+            mesh.weld_weights = weld_w
 
     body_arrays = _base_body_arrays(state, bones, morph_normals, hidden_faces or None, bake_morphs=bake_morphs)
     specs: list[tuple[str, dict]] = [("Mesh", body_arrays)]
@@ -1172,6 +1312,7 @@ def write_multi_character(
             morph_targets=mesh.morph_targets,
             morph_normals=morph_normals,
             weld_normals=mesh.weld_normals,
+            weld_weights=mesh.weld_weights,
             bake_morphs=bake_morphs,
         )
         specs.append((mesh.name, arrays))
@@ -1256,6 +1397,12 @@ def main() -> None:
         action="store_true",
         help="export only the base figure mesh (skip conforming clothing/hair and grafts; wins over --conform)",
     )
+    ap.add_argument(
+        "--base-only-with-grafts",
+        action="store_true",
+        help="export the base figure mesh plus graft meshes only, merged into the base "
+        "(skip non-graft conforming clothing/hair; wins over --conform)",
+    )
     ap.add_argument("--verbose", action="store_true", help="print morph, pose, and geometry diagnostics")
     args = ap.parse_args()
 
@@ -1290,10 +1437,11 @@ def main() -> None:
         lname = str(name).lower()
         return edge_smooth if any(t.lower() in lname for t in edge_only) else None
 
+    grafts_only = args.base_only_with_grafts
     extra: list[ConformedMesh] | None = None
     if args.conform and not args.base_only:
         morph_state = scene_morph_state(state.char_data, state.library)
-        extra = [
+        loaded = [
             load_conformed_clothing(
                 state,
                 path,
@@ -1303,9 +1451,11 @@ def main() -> None:
                 morph_state=morph_state,
                 edge_smooth=smooth_for_name(os.path.basename(path)),
                 edge_smooth_iterations=edge_iterations,
+                grafts_only=grafts_only,
             )
             for path in args.conform
         ]
+        extra = [m for m in loaded if m is not None]
     elif is_scene and not args.base_only:
         extra = load_scene_conforms(
             state,
@@ -1313,7 +1463,14 @@ def main() -> None:
             edge_smooth=edge_smooth,
             edge_smooth_iterations=edge_iterations,
             edge_smooth_only=edge_only,
+            grafts_only=grafts_only,
         )
+
+    if grafts_only:
+        extra = _graft_only(extra or [])
+        if not extra:
+            print("warning: --base-only-with-grafts: no graft meshes found, exporting base only")
+            extra = None
 
     if extra is not None:
         write_multi_character(

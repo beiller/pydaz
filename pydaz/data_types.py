@@ -370,6 +370,10 @@ class IrayMaterial:
     normal: str = ""
     metallic_factor: float | None = None
     roughness_factor: float | None = None
+    roughness_map: str = ""
+    roughness_map_is_gloss: bool = False
+    roughness_map_factor: float = 1.0
+    metallic_map: str = ""
     diffuse_weight: float | None = None
     transmission_factor: float | None = None
     transmission_color: list[float] | None = None
@@ -422,6 +426,8 @@ class ConformedMesh:
     node_deltas: dict[str, NodeDelta] = field(default_factory=dict)
     # graft weld vertices: graft vertex index -> base figure normal (matched at export)
     weld_normals: dict[int, np.ndarray] | None = None
+    # graft weld vertices: graft vertex index -> (joints[4], weights[4]) copied from the base vertex
+    weld_weights: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
 
 
 @dataclass

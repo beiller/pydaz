@@ -165,6 +165,12 @@ the full airtight geometry (before hidden-face deletion), so seam/boundary
 vertices keep their smooth normals while UV seams are still split for rendering;
 graft weld normals use the same airtight base surface so multiple grafts compose.
 
+`--bake-morphs` bakes the weighted morphs into the base positions of the body
+and conforming meshes and drops all morph targets. Baked normals are not a
+sum of per-target normal deltas: normals are non-linear in position, so they
+are recomputed once on the baked positions from the full airtight geometry.
+Graft weld normals use the same baked base surface.
+
 The exporter self-checks by asserting the hip's exported world position
 equals its `center_point` (cm -> m).
 
@@ -200,6 +206,12 @@ equals its `center_point` (cm -> m).
   stored in the sRGB `baseColorTexture`. `alphaMode` / `alphaCutoff` are
   top-level glTF material properties (not inside `pbrMetallicRoughness`);
   cutout opacity uses `MASK` with `alphaCutoff: 0.5`.
+- `KHR_materials_transmission` (from Iray `Refraction Weight`) is exported only
+  for opaque materials: a cutout opacity texture or scalar < 1 makes the
+  material BLEND/MASK and suppresses transmission + `ior`, because a
+  masked/blended surface cannot refract as a solid volume. This keeps DAZ hair
+  (refraction weight ~0.6 + cutout opacity map) from exporting as glass while
+  eye materials (opaque, refraction weight 1) keep their glass.
 - Skinning: every exported vertex gets at least one joint weight. Vertices with
   no skin weights fall back to `hip`; meshes with no skin fall back to the root
   joint. Graft/prop bones that are missing from the base figure are exported as

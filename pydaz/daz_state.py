@@ -8,7 +8,7 @@ import json
 import math
 import os
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -507,6 +507,36 @@ def _merge_material_channels(dst: T.Material, base: T.Material) -> None:
         dst.diffuse = _copy_channel(base.diffuse)
 
 
+def _image_library_index(char_data: T.RawDict) -> dict[str, str]:
+    """Scene image_library maps a texture id to its file; some material channels
+    reference that id ('#id') instead of the path."""
+    out: dict[str, str] = {}
+    for e in char_data.get("image_library", []) or []:
+        if not isinstance(e, dict):
+            continue
+        eid = str(e.get("id") or "").lower()
+        maps = e.get("map") or []
+        url = str(maps[0].get("url") or "") if maps and isinstance(maps[0], dict) else ""
+        if eid and url:
+            out.setdefault(eid, url)
+    return out
+
+
+def _resolve_image_refs(mats: Iterable[T.Material], images: dict[str, str]) -> None:
+    for mat in mats:
+        channels = [mc.channel for mc in mat.channels]
+        if mat.diffuse is not None:
+            channels.append(mat.diffuse)
+        for ch in channels:
+            for attr in ("image_file", "image"):
+                v = getattr(ch, attr, "")
+                if not isinstance(v, str) or not v.startswith("#"):
+                    continue
+                hit = images.get(urllib.parse.unquote(v[1:]).lower())
+                if hit:
+                    setattr(ch, attr, hit)
+
+
 def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) -> dict[str, T.Material]:
     out: dict[str, T.Material] = {}
     if not char_data:
@@ -529,6 +559,7 @@ def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) 
             continue
         for grp in mm.groups:
             out.setdefault(grp, mm)
+    _resolve_image_refs(out.values(), _image_library_index(char_data))
     return out
 
 
@@ -704,6 +735,7 @@ def layer_materials(data: T.RawDict, frame: float = 0.0) -> dict[str, T.Material
         if value is None:
             continue
         _set_material_channel(mats[mat_id], cid, sub, value)
+    _resolve_image_refs(mats.values(), _image_library_index(data))
     return mats
 
 
@@ -1326,11 +1358,14 @@ def load_conformed_clothing(
     morph_state: tuple | None = None,
     edge_smooth: float | None = None,
     edge_smooth_iterations: int = 1,
-) -> ConformedMesh:
+    grafts_only: bool = False,
+) -> ConformedMesh | None:
     library = library or base_state.library
     data = load_daz_path(clothing_path, library)
     file = S.parse_daz(data)
     geom = file.geometry
+    if grafts_only and (geom is None or geom.graft is None):
+        return None
     if geom is None:
         raise ValueError(f"clothing has no geometry: {clothing_path}")
 
@@ -1450,6 +1485,7 @@ def load_scene_conforms(
     edge_smooth: float | None = None,
     edge_smooth_iterations: int = 1,
     edge_smooth_only: tuple[str, ...] = (),
+    grafts_only: bool = False,
 ) -> list[ConformedMesh]:
     scene = (state.char_data or {}).get("scene")
     if not scene:
@@ -1492,19 +1528,20 @@ def load_scene_conforms(
             lname = str(name).lower()
             if not any(t.lower() in lname for t in edge_smooth_only):
                 mesh_smooth = None
-        out.append(
-            load_conformed_clothing(
-                state,
-                u.asset_path,
-                scene_data=state.char_data,
-                library=state.library,
-                frame=frame,
-                name=name,
-                geometry_fragment=fragment,
-                context=context,
-                morph_state=morph_state,
-                edge_smooth=mesh_smooth,
-                edge_smooth_iterations=edge_smooth_iterations,
-            )
+        mesh = load_conformed_clothing(
+            state,
+            u.asset_path,
+            scene_data=state.char_data,
+            library=state.library,
+            frame=frame,
+            name=name,
+            geometry_fragment=fragment,
+            context=context,
+            morph_state=morph_state,
+            edge_smooth=mesh_smooth,
+            edge_smooth_iterations=edge_smooth_iterations,
+            grafts_only=grafts_only,
         )
+        if mesh is not None:
+            out.append(mesh)
     return out
