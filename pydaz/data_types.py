@@ -368,6 +368,9 @@ class IrayMaterial:
     alpha_mode: str = "OPAQUE"
     alpha_factor: float | None = None
     normal: str = ""
+    bump_map: str = ""
+    normal_strength: float = 1.0
+    bump_strength: float = 1.0
     metallic_factor: float | None = None
     roughness_factor: float | None = None
     roughness_map: str = ""

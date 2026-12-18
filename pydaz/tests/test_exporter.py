@@ -498,6 +498,81 @@ def test_gloss_map_inverted_to_roughness() -> None:
         assert int(arr[0, 0, 1]) > int(arr[0, -1, 1])
 
 
+def _normal_png(path: str, size: int = 64, rgb=(160, 128, 255)) -> str:
+    from PIL import Image
+
+    Image.new("RGB", (size, size), rgb).save(path)
+    return path
+
+
+def test_bump_map_converted_to_normal() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bump = _ramp_png(os.path.join(tmp, "bump.png"))
+        state = _state_channels([_chan("Bump Strength", 3.0, image_file=bump)])
+        out = os.path.join(tmp, "nrm.glb")
+        write_character(state, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+
+        mat = gltf["materials"][0]
+        src = gltf["textures"][mat["normalTexture"]["index"]]["source"]
+        assert gltf["images"][src]["name"] == "bump_NRM"
+        assert mat["normalTexture"]["scale"] == 1.0
+
+        arr = np.asarray(Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src))), dtype=np.int32)
+        # height rises left to right so the surface tilts towards -U; rows stay flat
+        assert 110 < int(arr[32, 32, 0]) <= 126
+        assert abs(int(arr[:, 32, 1].mean()) - 128) < 4
+        assert int(arr[:, :, 2].min()) > 200
+
+
+def test_normal_and_bump_are_composited() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bump = _ramp_png(os.path.join(tmp, "bump.png"))
+        nrm = _normal_png(os.path.join(tmp, "nrm.png"))
+        out = os.path.join(tmp, "both.glb")
+
+        both = _state_channels([_chan("Normal Map", 1.0, image_file=nrm), _chan("Bump Strength", 3.0, image_file=bump)])
+        write_character(both, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+        mat = gltf["materials"][0]
+        src = gltf["textures"][mat["normalTexture"]["index"]]["source"]
+        assert gltf["images"][src]["name"] == "nrm_NRM"
+        composited = int(np.asarray(Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src))))[32, 32, 0])
+
+        only = _state_channels([_chan("Normal Map", 1.0, image_file=nrm)])
+        write_character(only, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+        src = gltf["textures"][gltf["materials"][0]["normalTexture"]["index"]]["source"]
+        alone = int(np.asarray(Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src))))[32, 32, 0])
+
+        # the bump map leans towards -U, so it must pull the supplied +U map back
+        assert composited < alone
+
+
+def test_normal_maps_can_be_disabled() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        nrm = _normal_png(os.path.join(tmp, "nrm.png"))
+        state = _state_channels([_chan("Normal Map", 1.0, image_file=nrm)])
+        out = os.path.join(tmp, "off.glb")
+        write_character(state, out, tex_size=64, normal_strength=0.0)
+        gltf, _ = read_glb(out)
+        assert "normalTexture" not in gltf["materials"][0]
+        assert not gltf["images"]
+
+
+def test_height_map_classification() -> None:
+    from PIL import Image
+
+    from pydaz.exporters.gltf_min import _is_height_map
+
+    assert _is_height_map(Image.new("RGB", (64, 64), (128, 128, 128)))
+    assert not _is_height_map(Image.new("RGB", (64, 64), (128, 128, 255)))
+
+
 def test_image_library_ref_resolved() -> None:
     # DAZ stores some textures as '#id' keys into the scene image_library, not as paths.
     from pydaz.daz_state import collect_materials

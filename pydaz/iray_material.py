@@ -139,6 +139,9 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
     base_color, _ = _texture(mat, "diffuse", "baseColor", "Base Color")
     alpha, _ = _texture(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
     normal, _ = _texture(mat, "Normal Map", "normal", "Normal")
+    bump, _ = _texture(mat, "Bump Strength", "Bump Map", "Bump Height", "Height Map", "bump")
+    normal_strength = _scalar_raw(mat, "Normal Map", "Normal Bump Strength")
+    bump_strength = _scalar_raw(mat, "Bump Strength", "Bump Height", "Bump Map")
 
     cutout = _scalar(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
     if cutout is not None:
@@ -204,6 +207,9 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
         alpha_mode=alpha_mode,
         alpha_factor=alpha_factor,
         normal=normal,
+        bump_map=bump,
+        normal_strength=1.0 if normal_strength is None else normal_strength,
+        bump_strength=1.0 if bump_strength is None else bump_strength,
         metallic_factor=metallic,
         roughness_factor=roughness,
         roughness_map=rough_map,

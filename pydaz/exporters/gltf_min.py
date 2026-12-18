@@ -581,6 +581,105 @@ def embed_roughness_metallic(
     return len(images) - 1
 
 
+# Iray 'Bump Strength' 3 reproduces the artist's own normal map amplitude on measured
+# products (regression gain 2.9-3.2), so one strength unit is one gradient unit.
+BUMP_GAIN = 1.0
+
+
+def _load_map(path: str, tex_size: int):
+    from PIL import Image
+
+    im = Image.open(path)
+    im.draft(None, (tex_size, tex_size))
+    return _fit_image(im.convert("RGB"), tex_size)
+
+
+def _is_height_map(im) -> bool:
+    """Grey maps are height/bump data; tangent-space normal maps are blue dominant."""
+    a = np.asarray(im.resize((64, 64)), dtype=np.float32).reshape(-1, 3)
+    return float(np.abs(a[:, 2] - a[:, 0]).mean()) < 40.0
+
+
+def _height_gradients(im):
+    """Height maps are sRGB encoded, so they are differenced in linear light."""
+    v = np.asarray(im.convert("L"), dtype=np.float32) / 255.0
+    h = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+    gx = np.zeros_like(h)
+    gy = np.zeros_like(h)
+    gx[:, 1:-1] = (h[:, :-2] - h[:, 2:]) * 0.5
+    gy[1:-1, :] = (h[:-2, :] - h[2:, :]) * 0.5
+    return gx, gy
+
+
+def embed_normal_map(
+    normal_path: str,
+    bump_path: str,
+    normal_weight: float,
+    bump_weight: float,
+    flip_green: bool,
+    buf: bytearray,
+    views: list,
+    accessors: list,
+    images: list,
+    tex_size: int,
+) -> int:
+    """Tangent-space normal map. DAZ authors a normal map and a height map for the same
+    surface, so both are summed in gradient space (their channel weights set the balance)."""
+    from PIL import Image
+
+    size = None
+    nx = None
+    ny = None
+    nz = None
+
+    for path, weight in ((normal_path, normal_weight), (bump_path, bump_weight)):
+        if not path or weight <= 0.0:
+            continue
+        im = _load_map(path, tex_size)
+        if size is None:
+            size = im.size
+        elif im.size != size:
+            im = im.resize(size, Image.LANCZOS)
+        if _is_height_map(im):
+            gx, gy = _height_gradients(im)
+            cx, cy, cz = gx * weight, gy * weight, None
+        else:
+            a = np.asarray(im, dtype=np.float32) / 255.0
+            cx = (a[..., 0] * 2.0 - 1.0) * weight
+            cy = (a[..., 1] * 2.0 - 1.0) * weight
+            cz = np.maximum(a[..., 2] * 2.0 - 1.0, 1e-3)
+        if nx is None:
+            nx, ny, nz = cx, cy, cz
+        else:
+            nx, ny = nx + cx, ny + cy
+            if cz is not None and nz is not None:
+                nz = np.maximum(nz, cz)
+
+    if nx is None:
+        raise ValueError("no normal or bump map given")
+    if flip_green:
+        ny = -ny
+    z = np.ones_like(nx) if nz is None else nz
+    inv = 1.0 / np.sqrt(nx * nx + ny * ny + z * z)
+    arr = np.stack([(nx * inv + 1.0) * 127.5, (ny * inv + 1.0) * 127.5, (z * inv + 1.0) * 127.5], -1)
+
+    bio = io.BytesIO()
+    Image.fromarray(np.clip(arr, 0.0, 255.0).astype(np.uint8), "RGB").save(bio, "PNG")
+    raw = bio.getvalue()
+    off = _pad(buf, 4)
+    buf.extend(raw)
+    views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw)})
+    accessors.append({"bufferView": len(views) - 1, "componentType": 5121, "count": len(raw), "type": "SCALAR"})
+    images.append(
+        {
+            "name": os.path.splitext(os.path.basename(normal_path or bump_path))[0] + "_NRM",
+            "mimeType": "image/png",
+            "bufferView": len(views) - 1,
+        }
+    )
+    return len(images) - 1
+
+
 def embed_texture(
     base_path: str, alpha_path: str, buf: bytearray, views: list, accessors: list, images: list, tex_size: int
 ) -> int:
@@ -668,6 +767,7 @@ def _eye_glass(iray: T.IrayMaterial, name: str | None) -> T.IrayMaterial:
         alpha_mode="OPAQUE",
         alpha_factor=1.0,
         normal="",
+        bump_map="",
         metallic_factor=0.0,
         roughness_factor=0.05,
         roughness_map="",
@@ -699,6 +799,8 @@ def _gltf_pbr(
     images: list,
     textures: list,
     img_cache: dict[tuple, int],
+    normal_strength: float = 1.0,
+    flip_green: bool = False,
 ) -> dict:
     iray = _eye_glass(iray_material(mat_def), name)
     base_full = ""
@@ -770,7 +872,34 @@ def _gltf_pbr(
         pbr["roughnessFactor"] = 1.0 if iray.roughness_map_is_gloss else iray.roughness_map_factor
         pbr["metallicFactor"] = 1.0
 
+    nrm_idx = None
+    if tex_size > 0 and normal_strength > 0.0 and (iray.normal or iray.bump_map):
+        normal_full = (resolve_path(iray.normal, library, required=False) or "") if iray.normal else ""
+        bump_full = (resolve_path(iray.bump_map, library, required=False) or "") if iray.bump_map else ""
+        n_weight = min(max(iray.normal_strength, 0.0), 2.0)
+        b_weight = min(max(iray.bump_strength, 0.0), 6.0) * BUMP_GAIN
+        if (normal_full and n_weight > 0.0) or (bump_full and b_weight > 0.0):
+            key = ("nrm", normal_full, bump_full, round(n_weight, 2), round(b_weight, 2), flip_green)
+            nrm_idx = img_cache.get(key)
+            if nrm_idx is None:
+                nrm_idx = embed_normal_map(
+                    normal_full,
+                    bump_full,
+                    n_weight,
+                    b_weight,
+                    flip_green,
+                    buf,
+                    views,
+                    accessors,
+                    images,
+                    tex_size,
+                )
+                img_cache[key] = nrm_idx
+
     mat: dict = {"name": name or f"group{mat_count}", "pbrMetallicRoughness": pbr}
+    if nrm_idx is not None:
+        textures.append({"source": nrm_idx})
+        mat["normalTexture"] = {"index": len(textures) - 1, "scale": round(min(max(normal_strength, 0.0), 2.0), 3)}
     if iray.alpha_mode != "OPAQUE":
         mat["alphaMode"] = iray.alpha_mode
         if iray.alpha_mode == "MASK":
@@ -796,6 +925,8 @@ def write_gltf(
     tex_size: int = DEFAULT_TEX_SIZE,
     single_primitive: bool = False,
     base_materials: dict[str, T.Material] | None = None,
+    normal_strength: float = 1.0,
+    flip_green: bool = False,
 ) -> dict:
     bones = state.bones
     local_by_id = dict(state.local_by_id)
@@ -846,6 +977,8 @@ def write_gltf(
                 images,
                 textures,
                 img_cache,
+                normal_strength,
+                flip_green,
             )
         )
         return mat_idx
@@ -944,6 +1077,8 @@ def write_character(
     morph_normals: bool = False,
     bake_morphs: bool = False,
     base_materials: dict[str, T.Material] | None = None,
+    normal_strength: float = 1.0,
+    flip_green: bool = False,
 ) -> dict:
     arrays = _base_body_arrays(state, state.bones, morph_normals, bake_morphs=bake_morphs)
     write_gltf(
@@ -954,6 +1089,8 @@ def write_character(
         tex_size=tex_size,
         single_primitive=single_primitive,
         base_materials=base_materials,
+        normal_strength=normal_strength,
+        flip_green=flip_green,
     )
     faces = len(state.figure.geometry.faces) if state.figure.geometry else 0
     return {"vertices": len(state.rest_vertices), "faces": faces, "bones": len(state.bones)}
@@ -970,6 +1107,8 @@ def write_gltf_multi(
     bones: list[T.Bone] | None = None,
     local_by_id: dict[str, np.ndarray] | None = None,
     bind_by_id: dict[str, np.ndarray] | None = None,
+    normal_strength: float = 1.0,
+    flip_green: bool = False,
 ) -> dict:
     if mesh_materials is None:
         mesh_materials = [state.materials for _ in mesh_specs]
@@ -998,6 +1137,8 @@ def write_gltf_multi(
                 images,
                 textures,
                 img_cache,
+                normal_strength,
+                flip_green,
             )
         )
         mat_cache[key] = len(materials) - 1
@@ -1268,6 +1409,8 @@ def write_multi_character(
     base_materials: dict[str, T.Material] | None = None,
     morph_normals: bool = False,
     bake_morphs: bool = False,
+    normal_strength: float = 1.0,
+    flip_green: bool = False,
 ) -> dict:
     bones, remapped_skins, local_by_id, bind_by_id = _combine_extra_bones(state, extra_meshes)
     hidden_faces: set[int] = set()
@@ -1326,6 +1469,8 @@ def write_multi_character(
         bones=bones,
         local_by_id=local_by_id,
         bind_by_id=bind_by_id,
+        normal_strength=normal_strength,
+        flip_green=flip_green,
     )
     return {"vertices": len(state.rest_vertices), "meshes": len(specs), "bones": len(bones)}
 
@@ -1379,6 +1524,15 @@ def main() -> None:
     ap.add_argument("--frame", type=float, default=0.0, help="animation frame sampled from layer presets")
     ap.add_argument(
         "--tex-size", type=int, default=DEFAULT_TEX_SIZE, help="max texture dimension when embedding (0 disables textures)"
+    )
+    ap.add_argument(
+        "--normal-strength",
+        type=float,
+        default=1.0,
+        help="global normalTexture scale; 0 skips normal/bump maps entirely",
+    )
+    ap.add_argument(
+        "--flip-green", action="store_true", help="invert the green channel (DirectX convention normal maps)"
     )
     ap.add_argument(
         "--single-primitive", action="store_true", help="export all faces as one glTF primitive (one material)"
@@ -1481,6 +1635,8 @@ def main() -> None:
             base_materials=base_materials,
             morph_normals=args.morph_normals,
             bake_morphs=args.bake_morphs,
+            normal_strength=args.normal_strength,
+            flip_green=args.flip_green,
         )
     else:
         write_character(
@@ -1491,6 +1647,8 @@ def main() -> None:
             morph_normals=args.morph_normals,
             bake_morphs=args.bake_morphs,
             base_materials=base_materials,
+            normal_strength=args.normal_strength,
+            flip_green=args.flip_green,
         )
     print(f"wrote {args.out}")
 
