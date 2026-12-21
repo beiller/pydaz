@@ -486,14 +486,7 @@ def evaluate_morphs(
 
 
 def _channel_clone(src: T.Channel) -> T.Channel:
-    return T.Channel(
-        id=src.id,
-        type=src.type,
-        value=src.value,
-        current_value=src.current_value,
-        image_file=src.image_file,
-        image=src.image,
-    )
+    return dataclasses.replace(src)
 
 
 def _merge_material_channels(dst: T.Material, base: T.Material) -> None:
@@ -522,7 +515,31 @@ def _image_library_index(char_data: T.RawDict) -> dict[str, str]:
     return out
 
 
-def _resolve_image_refs(mats: Iterable[T.Material], images: dict[str, str]) -> None:
+def _image_gamma_index(char_data: T.RawDict) -> dict[str, int]:
+    """`map_gamma` per texture key from `image_library`: DAZ marks data maps (opacity,
+    normal, roughness) gamma 1 = linear and colour maps (diffuse, SSS) gamma 0 = sRGB."""
+    out: dict[str, int] = {}
+    for e in char_data.get("image_library", []) or []:
+        if not isinstance(e, dict) or not isinstance(e.get("map_gamma"), int):
+            continue
+        g = int(e["map_gamma"])
+        keys = [str(e.get("id") or ""), str(e.get("name") or "")]
+        maps = e.get("map") or []
+        if maps and isinstance(maps[0], dict):
+            url = str(maps[0].get("url") or "")
+            keys += [url, os.path.basename(url)]
+        for k in keys:
+            k = urllib.parse.unquote(k).lower()
+            if k:
+                out.setdefault(k, g)
+    return out
+
+
+def _resolve_image_refs(
+    mats: Iterable[T.Material], images: dict[str, str], gammas: dict[str, int] | None = None
+) -> None:
+    """Replace '#imageId' texture references with library paths and stamp each mapped
+    channel with its `map_gamma` (1 = linear data, 0 = sRGB colour)."""
     for mat in mats:
         channels = [mc.channel for mc in mat.channels]
         if mat.diffuse is not None:
@@ -535,6 +552,16 @@ def _resolve_image_refs(mats: Iterable[T.Material], images: dict[str, str]) -> N
                 hit = images.get(urllib.parse.unquote(v[1:]).lower())
                 if hit:
                     setattr(ch, attr, hit)
+            if gammas and ch.map_gamma < 0:
+                for attr in ("image_file", "image"):
+                    v = getattr(ch, attr, "")
+                    if not isinstance(v, str) or not v or v.startswith("#"):
+                        continue
+                    u = urllib.parse.unquote(v).lower()
+                    g = gammas.get(u, gammas.get(os.path.basename(u)))
+                    if g is not None:
+                        ch.map_gamma = g
+                        break
 
 
 def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) -> dict[str, T.Material]:
@@ -559,7 +586,7 @@ def collect_materials(char_data: T.RawDict | None, fragment: str | None = None) 
             continue
         for grp in mm.groups:
             out.setdefault(grp, mm)
-    _resolve_image_refs(out.values(), _image_library_index(char_data))
+    _resolve_image_refs(out.values(), _image_library_index(char_data), _image_gamma_index(char_data))
     return out
 
 
@@ -735,7 +762,7 @@ def layer_materials(data: T.RawDict, frame: float = 0.0) -> dict[str, T.Material
         if value is None:
             continue
         _set_material_channel(mats[mat_id], cid, sub, value)
-    _resolve_image_refs(mats.values(), _image_library_index(data))
+    _resolve_image_refs(mats.values(), _image_library_index(data), _image_gamma_index(data))
     return mats
 
 

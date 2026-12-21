@@ -362,6 +362,120 @@ def test_transmission_suppressed_by_cutout_texture() -> None:
         assert "KHR_materials_ior" not in (mat.get("extensions") or {})
 
 
+def test_boundary_edge_fraction_separates_cards_from_closed_meshes() -> None:
+    from pydaz.exporters.gltf_min import _boundary_edge_fraction
+
+    # 2x2 quad card grid: open surface, most edges on the boundary
+    card = [
+        (0, 0, (0, 1, 4, 3)),
+        (1, 0, (1, 2, 5, 4)),
+        (2, 0, (3, 4, 7, 6)),
+        (3, 0, (4, 5, 8, 7)),
+    ]
+    # cube: closed manifold, no boundary edges
+    box = [
+        (0, 0, (0, 1, 2, 3)),
+        (1, 0, (4, 7, 6, 5)),
+        (2, 0, (0, 4, 5, 1)),
+        (3, 0, (3, 2, 6, 7)),
+        (4, 0, (0, 3, 7, 4)),
+        (5, 0, (1, 5, 6, 2)),
+    ]
+    assert abs(_boundary_edge_fraction(card) - 8 / 12) < 1e-9
+    assert _boundary_edge_fraction(box) == 0.0
+
+
+def test_open_surface_mesh_is_double_sided() -> None:
+    # hair cards are open surfaces: DAZ renders both faces of every card and shell
+    state = _state_channels([_chan("Cutout Opacity", 1.0, image_file="/Runtime/Textures/Cut.jpg")])
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "double.glb")
+        write_character(state, out, tex_size=0)
+        mat = read_glb(out)[0]["materials"][0]
+        assert mat.get("doubleSided") is True
+        assert mat.get("alphaMode") == "BLEND"
+        assert "alphaCutoff" not in mat
+
+        closed = os.path.join(tmp, "single.glb")
+        write_character(state, closed, tex_size=0, double_sided_boundary=0.0)
+        other = read_glb(closed)[0]["materials"][0]
+        assert not other.get("doubleSided")
+        assert other.get("alphaMode") == "BLEND"
+
+
+def _exported_alpha(gltf: dict, bin_data: bytes, mat_idx: int = 0) -> np.ndarray:
+    from PIL import Image
+
+    pbr = gltf["materials"][mat_idx]["pbrMetallicRoughness"]
+    src = gltf["textures"][pbr["baseColorTexture"]["index"]]["source"]
+    return np.asarray(Image.open(io.BytesIO(_image_bytes(gltf, bin_data, src))))[..., 3]
+
+
+def test_cutout_alpha_is_stored_linear() -> None:
+    # glTF baseColorTexture alpha is linear and DAZ marks opacity maps map_gamma 1,
+    # so the stored values must pass through untouched (no sRGB re-encode)
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        op = os.path.join(tmp, "op.png")
+        ramp = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+        Image.fromarray(ramp, "L").save(op)
+
+        state = _state_channels([_chan("Cutout Opacity", 1.0, image_file=op)])
+        out = os.path.join(tmp, "linear.glb")
+        write_character(state, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+        assert abs(int(_exported_alpha(gltf, bin_data).mean()) - int(ramp.mean())) <= 2
+
+
+def test_srgb_marked_opacity_map_is_decoded() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        op = os.path.join(tmp, "op.png")
+        ramp = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+        Image.fromarray(ramp, "L").save(op)
+
+        chan = T.Channel(id="Cutout Opacity", type="float", value=1.0, current_value=1.0, image_file=op, map_gamma=0)
+        state = _state_channels([chan])
+        out = os.path.join(tmp, "srgb.glb")
+        write_character(state, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+        mean = float(_exported_alpha(gltf, bin_data).mean()) / 255.0
+        x = ramp.astype(np.float32) / 255.0
+        expected = float(np.mean(((x + 0.055) / 1.055) ** 2.4))
+        assert abs(mean - expected) < 0.02 and mean < 0.4
+
+
+def test_cutout_scalar_multiplies_opacity_map() -> None:
+    # Iray scales the opacity map by the channel value; the factor must survive in baseColorFactor.a
+    state = _state_channels([_chan("Cutout Opacity", 0.6, image_file="/Runtime/Textures/Cut.jpg")])
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "scalar_map.glb")
+        write_character(state, out, tex_size=0)
+        gltf, _ = read_glb(out)
+        assert round(gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3], 3) == 0.6
+
+
+def test_cutout_scalar_above_one_amplifies_alpha() -> None:
+    # DAZ hair cards set Cutout Opacity to 2-3x to fatten thin strands; a glTF factor cannot
+    # exceed 1, so the amplifier is baked into the stored alpha (Iray scales the map the same way)
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        op = os.path.join(tmp, "op.png")
+        ramp = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+        Image.fromarray(ramp, "L").save(op)
+
+        state = _state_channels([_chan("Cutout Opacity", 3.0, image_file=op)])
+        out = os.path.join(tmp, "gain.glb")
+        write_character(state, out, tex_size=64)
+        gltf, bin_data = read_glb(out)
+        got = _exported_alpha(gltf, bin_data).astype(np.float32) / 255.0
+        expected = np.clip(ramp.astype(np.float32) / 255.0 * 3.0, 0.0, 1.0)
+        assert float(np.abs(got - expected).mean()) < 0.02
+
+
 def test_transmission_suppressed_by_cutout_scalar() -> None:
     state = _state_with_refraction(cutout_value=0.5, cutout_texture=False)
     with tempfile.TemporaryDirectory() as tmp:
@@ -615,6 +729,37 @@ def test_unresolved_image_ref_falls_back_to_tint() -> None:
     iray = iray_material(mat)
     assert iray.base_color == ""
     assert [round(v, 3) for v in iray.base_color_factor] == [0.9, 0.2, 0.2, 1.0]
+
+
+def test_diffuse_tint_multiplies_base_color_texture() -> None:
+    # hair caps author a grayscale opacity map in the diffuse slot and tint it dark;
+    # the tint must survive as baseColorFactor (the texture stays shared/deduped)
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tex = os.path.join(tmp, "cap.png")
+        Image.new("RGB", (8, 8), (97, 97, 97)).save(tex)
+        state = make_state()
+        state.materials["Skin"] = T.Material(
+            id="Skin-1",
+            url=T.DazUrl(),
+            geometry=T.DazUrl(),
+            groups=["Skin"],
+            diffuse=T.Channel(
+                id="diffuse",
+                type="float_color",
+                value=[0.753, 0.753, 0.753],
+                current_value=[0.137, 0.098, 0.063],
+                image_file=tex,
+            ),
+        )
+        out = os.path.join(tmp, "tint.glb")
+        write_character(state, out, tex_size=32)
+        gltf, _ = read_glb(out)
+
+        pbr = gltf["materials"][0]["pbrMetallicRoughness"]
+        assert "baseColorTexture" in pbr
+        assert [round(v, 3) for v in pbr["baseColorFactor"]] == [0.137, 0.098, 0.063, 1.0]
 
 
 def _state_group(group: str, channels: list[T.Channel]) -> T.DazCharacterState:

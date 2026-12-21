@@ -62,6 +62,8 @@ class Channel:
     current_value: Any = None
     image_file: str = ""
     image: str = ""
+    # DAZ image_library map_gamma: 1 = linear data, 0 = sRGB colour, -1 = unknown
+    map_gamma: int = -1
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Channel:
@@ -72,6 +74,7 @@ class Channel:
             current_value=d.get("current_value", d.get("value")),
             image_file=d.get("image_file", "") or "",
             image=d.get("image", "") or "",
+            map_gamma=int(d["map_gamma"]) if isinstance(d.get("map_gamma"), int) else -1,
         )
 
     @property
@@ -367,6 +370,8 @@ class IrayMaterial:
     alpha: str = ""
     alpha_mode: str = "OPAQUE"
     alpha_factor: float | None = None
+    alpha_gain: float = 1.0
+    alpha_srgb: bool = False
     normal: str = ""
     bump_map: str = ""
     normal_strength: float = 1.0

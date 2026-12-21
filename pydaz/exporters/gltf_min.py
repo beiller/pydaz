@@ -11,6 +11,7 @@ import os
 import struct
 from collections.abc import Callable
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -70,6 +71,32 @@ def _triangulate_faces(faces: list, material_groups: list[str]):
         tri_lists.extend(tris)
         group_tris.setdefault(name, []).extend(tris)
     return tri_lists, group_tris
+
+
+def _boundary_edge_fraction(faces: list) -> float:
+    """Fraction of edges owned by a single face. Hair cards, shells and other open
+    surfaces score high (DAZ hair ~0.9); closed meshes score near zero."""
+    rings = [vs for _, _, vs in faces if len(vs) > 1]
+    if not rings:
+        return 0.0
+    lengths = np.fromiter((len(r) + 1 for r in rings), dtype=np.int64, count=len(rings))
+    total = int(lengths.sum())
+    flat = np.fromiter(chain.from_iterable((r + (r[0],) for r in rings)), dtype=np.int64, count=total)
+    face_of = np.repeat(np.arange(len(rings), dtype=np.int64), lengths)
+    starts = np.zeros(len(rings), dtype=np.int64)
+    np.cumsum(lengths[:-1], out=starts[1:])
+    keep = (np.arange(total, dtype=np.int64) - starts[face_of]) < lengths[face_of] - 1
+    idx = np.flatnonzero(keep)
+    a, b = flat[idx], flat[idx + 1]
+    n_verts = int(flat.max()) + 1
+    key = np.minimum(a, b) * np.int64(n_verts) + np.maximum(a, b)
+    _, counts = np.unique(key, return_counts=True)
+    return float((counts == 1).mean()) if counts.size else 0.0
+
+
+def _is_open_surfaced(faces: list | None, threshold: float) -> bool:
+    """Open surfaces (hair cards, shells, capes) are rendered from both faces in DAZ."""
+    return threshold > 0.0 and faces is not None and _boundary_edge_fraction(faces) > threshold
 
 
 def _skin_influences(n_verts: int, skin: T.Skin | None, bone_list: list[T.Bone]) -> tuple[np.ndarray, np.ndarray]:
@@ -285,6 +312,9 @@ def _min_max(arr: np.ndarray) -> tuple[list, list]:
 
 COMPONENT_TYPE = {np.dtype(np.float32): 5126, np.dtype(np.uint16): 5123, np.dtype(np.uint32): 5125}
 DEFAULT_TEX_SIZE = 256
+# boundary-edge fraction above which a mesh is treated as open-surfaced (hair cards are ~0.7,
+# closed clothing/props < 0.05) and therefore rendered from both faces
+DEFAULT_DOUBLE_SIDED_BOUNDARY = 0.4
 
 
 class _ViewWriter:
@@ -506,12 +536,8 @@ def _pose_animation(
     return []
 
 
-def _linear_to_srgb_image(img) -> Image.Image:
-    arr = np.asarray(img, dtype=np.float32) / 255.0
-    arr = np.where(arr <= 0.0031308, arr * 12.92, 1.055 * np.power(arr, 1.0 / 2.4) - 0.055)
-    from PIL import Image
-
-    return Image.fromarray((np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8), "L")
+def _srgb_to_linear(arr: np.ndarray) -> np.ndarray:
+    return np.where(arr <= 0.04045, arr / 12.92, ((arr + 0.055) / 1.055) ** 2.4)
 
 
 def _fit_image(im: Image.Image, tex_size: int) -> Image.Image:
@@ -681,7 +707,15 @@ def embed_normal_map(
 
 
 def embed_texture(
-    base_path: str, alpha_path: str, buf: bytearray, views: list, accessors: list, images: list, tex_size: int
+    base_path: str,
+    alpha_path: str,
+    buf: bytearray,
+    views: list,
+    accessors: list,
+    images: list,
+    tex_size: int,
+    alpha_srgb: bool = False,
+    alpha_gain: float = 1.0,
 ) -> int:
     from PIL import Image
 
@@ -695,9 +729,18 @@ def embed_texture(
         im = Image.new("RGB", (size, size), (255, 255, 255))
 
     if alpha_path:
-        alpha = _fit_image(Image.open(alpha_path), tex_size)
-        alpha = alpha.convert("L").resize(im.size, Image.LANCZOS)
-        alpha = _linear_to_srgb_image(alpha)
+        # glTF baseColorTexture alpha is linear: DAZ opacity maps are linear data
+        # (image_library map_gamma 1) and are stored as-is; a gamma-0 map is decoded.
+        # Iray also scales the map by the Cutout Opacity value (>1 amplifies thin strands)
+        alpha = Image.open(alpha_path).convert("L")
+        if alpha.size != im.size:
+            alpha = alpha.resize(im.size, Image.BOX)
+        vals = np.asarray(alpha, dtype=np.float32) / 255.0
+        if alpha_srgb:
+            vals = _srgb_to_linear(vals)
+        if alpha_gain != 1.0:
+            vals = vals * float(alpha_gain)
+        alpha = Image.fromarray((np.clip(vals, 0.0, 1.0) * 255.0).astype(np.uint8), "L")
         im = im.convert("RGBA")
         im.putalpha(alpha)
     elif im.mode != "RGB":
@@ -801,6 +844,7 @@ def _gltf_pbr(
     img_cache: dict[tuple, int],
     normal_strength: float = 1.0,
     flip_green: bool = False,
+    open_surface: bool = False,
 ) -> dict:
     iray = _eye_glass(iray_material(mat_def), name)
     base_full = ""
@@ -817,18 +861,31 @@ def _gltf_pbr(
     }
     tex_idx = None
     if base_full or alpha_full:
-        key = ("pbr", base_full, alpha_full)
+        gain = round(iray.alpha_gain, 3)
+        key = ("pbr", base_full, alpha_full, iray.alpha_srgb, gain)
         if key in img_cache:
             tex_idx = img_cache[key]
         else:
-            tex_idx = embed_texture(base_full, alpha_full, buf, views, accessors, images, tex_size)
+            tex_idx = embed_texture(
+                base_full,
+                alpha_full,
+                buf,
+                views,
+                accessors,
+                images,
+                tex_size,
+                alpha_srgb=iray.alpha_srgb,
+                alpha_gain=iray.alpha_gain,
+            )
             img_cache[key] = tex_idx
 
     tint = iray.transmission_color or [1.0, 1.0, 1.0]
+    diffuse_factor = iray.base_color_factor or [1.0, 1.0, 1.0, 1.0]
     if tex_idx is not None:
         textures.append({"source": tex_idx})
         pbr["baseColorTexture"] = {"index": len(textures) - 1}
-        base_factor = [1.0, 1.0, 1.0, 1.0] if base_full else (iray.base_color_factor or [1.0, 1.0, 1.0, 1.0])
+        # the DAZ diffuse tint multiplies the map, so it exports as the glTF factor
+        base_factor = diffuse_factor
     else:
         if iray.base_color_factor is not None:
             base_factor = iray.base_color_factor
@@ -897,13 +954,14 @@ def _gltf_pbr(
                 img_cache[key] = nrm_idx
 
     mat: dict = {"name": name or f"group{mat_count}", "pbrMetallicRoughness": pbr}
+    if open_surface:
+        # cards and shells are single-sided planes in DAZ but render from both sides
+        mat["doubleSided"] = True
     if nrm_idx is not None:
         textures.append({"source": nrm_idx})
         mat["normalTexture"] = {"index": len(textures) - 1, "scale": round(min(max(normal_strength, 0.0), 2.0), 3)}
     if iray.alpha_mode != "OPAQUE":
         mat["alphaMode"] = iray.alpha_mode
-        if iray.alpha_mode == "MASK":
-            mat["alphaCutoff"] = 0.5
     exts: dict = {}
     if iray.transmission_factor is not None:
         exts["KHR_materials_transmission"] = {"transmissionFactor": iray.transmission_factor}
@@ -927,6 +985,7 @@ def write_gltf(
     base_materials: dict[str, T.Material] | None = None,
     normal_strength: float = 1.0,
     flip_green: bool = False,
+    open_surface: bool = False,
 ) -> dict:
     bones = state.bones
     local_by_id = dict(state.local_by_id)
@@ -979,6 +1038,7 @@ def write_gltf(
                 img_cache,
                 normal_strength,
                 flip_green,
+                open_surface,
             )
         )
         return mat_idx
@@ -1079,7 +1139,9 @@ def write_character(
     base_materials: dict[str, T.Material] | None = None,
     normal_strength: float = 1.0,
     flip_green: bool = False,
+    double_sided_boundary: float = DEFAULT_DOUBLE_SIDED_BOUNDARY,
 ) -> dict:
+    body_faces = state.figure.geometry.faces if state.figure.geometry else None
     arrays = _base_body_arrays(state, state.bones, morph_normals, bake_morphs=bake_morphs)
     write_gltf(
         out_path,
@@ -1091,9 +1153,9 @@ def write_character(
         base_materials=base_materials,
         normal_strength=normal_strength,
         flip_green=flip_green,
+        open_surface=_is_open_surfaced(body_faces, double_sided_boundary),
     )
-    faces = len(state.figure.geometry.faces) if state.figure.geometry else 0
-    return {"vertices": len(state.rest_vertices), "faces": faces, "bones": len(state.bones)}
+    return {"vertices": len(state.rest_vertices), "faces": len(body_faces or []), "bones": len(state.bones)}
 
 
 def write_gltf_multi(
@@ -1109,9 +1171,12 @@ def write_gltf_multi(
     bind_by_id: dict[str, np.ndarray] | None = None,
     normal_strength: float = 1.0,
     flip_green: bool = False,
+    open_surfaces: list[bool] | None = None,
 ) -> dict:
     if mesh_materials is None:
         mesh_materials = [state.materials for _ in mesh_specs]
+    if open_surfaces is None:
+        open_surfaces = [False] * len(mesh_specs)
     writer = _ViewWriter()
     images: list[dict] = []
     textures: list[dict] = []
@@ -1139,6 +1204,7 @@ def write_gltf_multi(
                 img_cache,
                 normal_strength,
                 flip_green,
+                open_surfaces[mesh_idx],
             )
         )
         mat_cache[key] = len(materials) - 1
@@ -1411,6 +1477,7 @@ def write_multi_character(
     bake_morphs: bool = False,
     normal_strength: float = 1.0,
     flip_green: bool = False,
+    double_sided_boundary: float = DEFAULT_DOUBLE_SIDED_BOUNDARY,
 ) -> dict:
     bones, remapped_skins, local_by_id, bind_by_id = _combine_extra_bones(state, extra_meshes)
     hidden_faces: set[int] = set()
@@ -1441,10 +1508,13 @@ def write_multi_character(
             mesh.weld_weights = weld_w
 
     body_arrays = _base_body_arrays(state, bones, morph_normals, hidden_faces or None, bake_morphs=bake_morphs)
+    body_faces = state.figure.geometry.faces if state.figure.geometry else None
+    open_surfaces = [_is_open_surfaced(body_faces, double_sided_boundary)]
     specs: list[tuple[str, dict]] = [("Mesh", body_arrays)]
     mesh_materials: list[dict[str, T.Material]] = [base_materials if base_materials is not None else state.materials]
     for mesh, skin in zip(extra_meshes, remapped_skins):
         mesh_materials.append(mesh.materials)
+        open_surfaces.append(_is_open_surfaced(mesh.geometry.faces, double_sided_boundary))
         arrays = build_mesh_arrays(
             state.figure,
             mesh.uvset,
@@ -1471,6 +1541,7 @@ def write_multi_character(
         bind_by_id=bind_by_id,
         normal_strength=normal_strength,
         flip_green=flip_green,
+        open_surfaces=open_surfaces,
     )
     return {"vertices": len(state.rest_vertices), "meshes": len(specs), "bones": len(bones)}
 
@@ -1557,6 +1628,13 @@ def main() -> None:
         help="export the base figure mesh plus graft meshes only, merged into the base "
         "(skip non-graft conforming clothing/hair; wins over --conform)",
     )
+    ap.add_argument(
+        "--double-sided-boundary",
+        type=float,
+        default=DEFAULT_DOUBLE_SIDED_BOUNDARY,
+        help="meshes whose boundary-edge fraction exceeds this (hair cards ~0.7) are open surfaces "
+        "and export as doubleSided; DAZ renders both faces of cards and shells (0 disables)",
+    )
     ap.add_argument("--verbose", action="store_true", help="print morph, pose, and geometry diagnostics")
     args = ap.parse_args()
 
@@ -1637,6 +1715,7 @@ def main() -> None:
             bake_morphs=args.bake_morphs,
             normal_strength=args.normal_strength,
             flip_green=args.flip_green,
+            double_sided_boundary=args.double_sided_boundary,
         )
     else:
         write_character(
@@ -1649,6 +1728,7 @@ def main() -> None:
             base_materials=base_materials,
             normal_strength=args.normal_strength,
             flip_green=args.flip_green,
+            double_sided_boundary=args.double_sided_boundary,
         )
     print(f"wrote {args.out}")
 

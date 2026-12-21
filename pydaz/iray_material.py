@@ -22,6 +22,13 @@ def _texture(mat: T.Material, *ids: str) -> tuple[str, str]:
     return "", ""
 
 
+def _is_srgb_map(mat: T.Material, cid: str) -> bool:
+    """DAZ tags each texture's colour space in image_library: map_gamma 0 = sRGB colour,
+    1 = linear data (opacity, normal, roughness). Unknown defaults to linear."""
+    ch = mat.channel(cid)
+    return ch is not None and ch.map_gamma == 0
+
+
 def _scalar(mat: T.Material, *ids: str) -> float | None:
     for cid in ids:
         ch = mat.channel(cid)
@@ -137,25 +144,30 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
         return IrayMaterial()
 
     base_color, _ = _texture(mat, "diffuse", "baseColor", "Base Color")
-    alpha, _ = _texture(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
+    alpha, alpha_cid = _texture(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
     normal, _ = _texture(mat, "Normal Map", "normal", "Normal")
     bump, _ = _texture(mat, "Bump Strength", "Bump Map", "Bump Height", "Height Map", "bump")
     normal_strength = _scalar_raw(mat, "Normal Map", "Normal Bump Strength")
     bump_strength = _scalar_raw(mat, "Bump Strength", "Bump Height", "Bump Map")
 
-    cutout = _scalar(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
-    if cutout is not None:
+    cutout = _scalar_raw(mat, "Cutout Opacity", "Opacity", "opacity", "alpha")
+    alpha_gain = 1.0
+    if cutout is not None and cutout < 1.0:
+        # Iray scales the opacity map by the channel value, so both can apply at once
         alpha_factor = min(max(cutout, 0.0), 1.0)
-        alpha_mode = "OPAQUE" if alpha_factor >= 1.0 else "BLEND"
+        alpha_mode = "BLEND"
     else:
         alpha_factor = None
         alpha_mode = "BLEND" if alpha else "OPAQUE"
+        if cutout is not None and cutout > 1.0 and alpha:
+            # an opacity amplifier (DAZ hair cards commonly use 2-3x): a glTF factor cannot
+            # exceed 1, so the gain has to be baked into the stored alpha instead
+            alpha_gain = float(cutout)
 
-    base_factor = None
-    if not base_color:
-        rgb = _vector(mat, "diffuse")
-        if rgb is not None:
-            base_factor = [*rgb, 1.0]
+    # Iray multiplies the diffuse tint by the diffuse map, so the tint applies
+    # whether or not a map is present
+    rgb = _vector_raw(mat, "diffuse")
+    base_factor = [*rgb, 1.0] if rgb is not None else None
 
     metallic = _scalar(mat, "Metallic Weight", "Metallic", "metallic")
     metallic_map, _ = _texture(mat, "Metallic Weight", "Metallic", "metallic")
@@ -206,6 +218,8 @@ def iray_material(mat: T.Material | None) -> IrayMaterial:
         alpha=alpha,
         alpha_mode=alpha_mode,
         alpha_factor=alpha_factor,
+        alpha_gain=alpha_gain,
+        alpha_srgb=_is_srgb_map(mat, alpha_cid) if alpha else False,
         normal=normal,
         bump_map=bump,
         normal_strength=1.0 if normal_strength is None else normal_strength,
